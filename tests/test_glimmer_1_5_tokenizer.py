@@ -1,3 +1,5 @@
+import hashlib
+
 import pytest
 from jinja2 import TemplateError
 from muse_inference.config import load_settings
@@ -76,3 +78,27 @@ def test_tool_call_and_result(tokenizer):
     ], tools=[{"type": "function", "function": {"name": "lookup", "description": "Look up a number"}}])
     assert '<atem:invoke name="lookup">\n<atem:parameter name="number">42</atem:parameter>' in rendered
     assert '<tool_output name="lookup">\nfound\n</tool_output>' in rendered
+
+
+# The Glimmer 1.5 serving template; change this pin only together with the template.
+TEMPLATE_SHA256 = "56f88c06ae072bcca8cbc2f13684c07cd90abd2b504d168629ade9350426966e"
+
+
+def test_template_is_the_pinned_serving_template():
+    template = resource_path("tokenizers/glimmer_1_5/chat_template.jinja").read_bytes()
+    assert hashlib.sha256(template).hexdigest() == TEMPLATE_SHA256
+
+
+def test_valid_recipients_are_sorted_by_code_point(tokenizer):
+    def namespace(name):
+        return {"type": "namespace", "name": name, "description": name,
+                "tools": [{"type": "function", "function": {"name": "run", "description": "Run"}}]}
+
+    rendered = prompt(tokenizer, tools=[
+        namespace("image_view"),
+        {"type": "function", "function": {"name": "lookup", "description": "Look up a number"}},
+        namespace("bash"),
+        namespace("browser"),
+    ])
+    assert ('# Valid recipients: "self", "commentary", "[func_name] (e.g., lookup)", '
+            '"bash.*", "browser.*", "image_view.*", "user".') in rendered

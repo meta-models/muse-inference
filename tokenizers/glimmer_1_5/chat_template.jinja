@@ -162,15 +162,19 @@
     {%- set rns.recipients = rns.recipients + ['"commentary"'] -%}
     {{- '- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n' -}}
     {%- if tools -%}
-        {%- set rt = namespace(first=none, ns=[]) -%}
+        {%- set rt = namespace(first=none, names=[]) -%}
         {%- for tool in tools -%}
             {%- if tool.type is defined and tool.type == 'namespace' -%}
-                {%- set rt.ns = rt.ns + ['"' ~ esc_header(tool.name) ~ '.*"'] -%}
+                {%- set rt.names = rt.names + [tool.name ~ '.*'] -%}
             {%- elif rt.first is none -%}
                 {%- set rt.first = (tool.function if tool.function is defined else tool).name -%}
+                {%- set rt.names = rt.names + ['[func_name] (e.g., ' ~ rt.first ~ ')'] -%}
             {%- endif -%}
         {%- endfor -%}
-        {%- set rns.recipients = rns.recipients + (['"[func_name] (e.g., ' ~ esc_header(rt.first) ~ ')"'] if rt.first is not none else []) + rt.ns -%}
+        {#- Sorted by code point, as the training renderer does. -#}
+        {%- for name in rt.names | unique(case_sensitive=true) | sort(case_sensitive=true) -%}
+            {%- set rns.recipients = rns.recipients + ['"' ~ esc_header(name) ~ '"'] -%}
+        {%- endfor -%}
         {{- '- "tool" or "[tool name]": the name of the tool to call.\n' -}}
     {%- endif -%}
     {%- set rns.recipients = rns.recipients + ['"user"'] -%}
