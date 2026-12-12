@@ -1,4 +1,5 @@
 """Serve .ptn models through the native worker backend."""
+import os
 import platform
 from unittest.mock import Mock
 
@@ -427,8 +428,206 @@ def test_only_linux_ptn_serving_looks_for_rocm(tmp_path, monkeypatch, name, syst
     monkeypatch.setattr(glimmer.platform, "system", lambda: system)
     monkeypatch.setattr(glimmer, "server_options", lambda model, settings: [])
     monkeypatch.setattr(glimmer, "native_serving_supported", lambda: True)
-    runtime_lookup = Mock()
+    order = []
+    runtime_lookup = Mock(side_effect=lambda: order.append("runtime"))
+    device_choice = Mock(side_effect=lambda settings: order.append("probe") or settings)
     monkeypatch.setattr(glimmer, "use_rocm_runtime", runtime_lookup)
+    monkeypatch.setattr(glimmer, "resolve_native_device", device_choice)
     with pytest.raises(Stop):
         glimmer.build_app(tmp_path / name, load_settings({}), api_dialect="openai", evict_idle_sessions=False)
-    assert runtime_lookup.called is called
+    # The probe only sees a ROCm GPU once the runtime is on the library path.
+    assert order == (["runtime", "probe"] if called else [])
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_the_launcher_gets_the_device_the_report_chose(tmp_path, monkeypatch, device):
+    import sys
+    import types
+
+    class Stop(Exception):
+        pass
+
+    vendor, muse = types.ModuleType("muse_inference._vendor"), types.ModuleType("muse_inference._vendor.glimmer")
+    launcher = types.ModuleType("muse_inference._vendor.glimmer.serve_batching")
+    launcher._parse_args = lambda argv: None
+    vendor.glimmer, muse.serve_batching = muse, launcher
+    for module in (vendor, muse, launcher):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(glimmer.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(glimmer, "native_serving_supported", lambda: True)
+    monkeypatch.setattr(glimmer, "use_rocm_runtime", lambda: None)
+    monkeypatch.setattr(glimmer, "resolve_native_device", lambda settings: settings.model_copy(update={"native_device": device}))
+    seen = []
+
+    def options(model, settings):
+        seen.append(settings.native_device)
+        raise Stop
+
+    monkeypatch.setattr(glimmer, "server_options", options)
+    with pytest.raises(Stop):
+        glimmer.build_app(tmp_path / "glimmer.ptn", load_settings({}), api_dialect="openai", evict_idle_sessions=False)
+    assert seen == [device]
+
+
+@pytest.fixture(autouse=True)
+def no_amd_gpus(tmp_path, monkeypatch):
+    # Tests choose the host's GPUs; the machine running them never decides.
+    monkeypatch.setattr(glimmer, "KFD_TOPOLOGY", tmp_path / "no-kfd")
+
+
+def device_report(devices, issues=(), returncode=0):
+    import json
+    import subprocess
+
+    report = {"schema": 1, "dynamic": True, "backend_dir": "native", "log": "",
+              "devices": [{"type": kind, "id": name} for kind, name in devices],
+              "issues": [{"module": module, "reason": reason} for module, reason in issues]}
+    return subprocess.CompletedProcess([], returncode, stdout="loading\n" + json.dumps(report) + "\n", stderr="")
+
+
+HIP_MISSING = ("libggml-hip.so", "libamdhip64.so.7: cannot open shared object file: No such file or directory")
+
+
+@pytest.mark.parametrize(("requested", "devices", "chosen"), [
+    ("auto", [("cpu", "cpu"), ("gpu", "rocm:0")], "gpu"),
+    ("gpu", [("cpu", "cpu"), ("gpu", "rocm:0")], "gpu"),
+    ("auto", [("cpu", "cpu")], "cpu"),
+])
+def test_the_worker_report_chooses_the_device(monkeypatch, capsys, requested, devices, chosen):
+    issues = [] if chosen == "gpu" else [HIP_MISSING]
+    monkeypatch.setattr(glimmer.subprocess, "run", lambda *args, **kwargs: device_report(devices, issues))
+    settings = glimmer.resolve_native_device(load_settings({"native_device": requested}))
+    assert settings.native_device == chosen
+    err = capsys.readouterr().err
+    if chosen == "cpu":
+        assert "no GPU for the native worker (libggml-hip.so: libamdhip64.so.7: cannot open" in err
+        assert "serving on the CPU" in err
+    else:
+        assert err == ""
+
+
+@pytest.mark.parametrize(("requested", "devices", "returncode", "error"), [
+    ("gpu", [("cpu", "cpu")], 0, "found no GPU: libggml-hip.so: libamdhip64.so.7"),
+    ("auto", [], 1, "found no usable device: libggml-hip.so"),
+])
+def test_a_missing_device_is_refused_with_the_reasons(monkeypatch, requested, devices, returncode, error):
+    monkeypatch.setattr(glimmer.subprocess, "run", lambda *args, **kwargs: device_report(devices, [HIP_MISSING], returncode))
+    with pytest.raises(ValueError, match=error):
+        glimmer.resolve_native_device(load_settings({"native_device": requested}))
+
+
+@pytest.mark.parametrize("result", ["old worker", "not json", "schema 2", "missing worker"])
+def test_a_worker_without_a_report_keeps_the_requested_device(monkeypatch, result):
+    import json
+    import subprocess
+
+    def run(*args, **kwargs):
+        if result == "missing worker":
+            raise FileNotFoundError(args[0][0])
+        stdout = {"old worker": "", "not json": "{not json\n", "schema 2": json.dumps({"schema": 2, "devices": []}) + "\n"}[result]
+        return subprocess.CompletedProcess([], 1, stdout=stdout, stderr="ERROR: unknown command line flag 'native_list_devices'")
+
+    monkeypatch.setattr(glimmer.subprocess, "run", run)
+    assert glimmer.resolve_native_device(load_settings({"native_device": "auto"})).native_device == "auto"
+
+
+def test_cpu_serving_never_probes_the_worker(monkeypatch):
+    probe = Mock()
+    monkeypatch.setattr(glimmer.subprocess, "run", probe)
+    assert glimmer.resolve_native_device(load_settings({"native_device": "cpu"})).native_device == "cpu"
+    assert not probe.called
+
+
+def test_the_probe_runs_the_packaged_worker_alone(monkeypatch):
+    calls = []
+    monkeypatch.setattr(glimmer.subprocess, "run", lambda argv, **kwargs: calls.append((argv, kwargs)) or device_report([("cpu", "cpu")]))
+    glimmer.native_report(glimmer.native_dir() / "muse_glimmer_batching_worker")
+    (argv, kwargs), = calls
+    assert argv[1:] == ["--backend=native", "--native_list_devices"]
+    assert kwargs["stdin"] is glimmer.subprocess.DEVNULL and kwargs["timeout"] > 0
+
+
+
+@pytest.fixture
+def amd_host(tmp_path, monkeypatch):
+    """A host with the given GPUs, serving with AMD's runtime wheels or a system ROCm."""
+    def make(versions, kernels=(), runtime="wheels"):
+        nodes = tmp_path / "kfd"
+        for index, version in enumerate([0, *versions]):  # node 0 is the CPU
+            (nodes / str(index)).mkdir(parents=True)
+            (nodes / str(index) / "properties").write_text(f"cpu_cores_count 0\ngfx_target_version {version}\nunique_id {index}\n")
+        site = tmp_path / "site"
+        libraries = site / ("_rocm_sdk_libraries/lib" if runtime == "wheels" else "opt-rocm/lib")
+        for name in kernels:
+            (libraries / "rocblas/library" / name).parent.mkdir(parents=True, exist_ok=True)
+            (libraries / "rocblas/library" / name).write_bytes(b"kernels")
+        dirs = [site / "_rocm_sdk_core/lib", libraries] if runtime == "wheels" else [libraries]
+        monkeypatch.setattr(glimmer, "KFD_TOPOLOGY", nodes)
+        monkeypatch.setattr(glimmer, "rocm_library_dirs", lambda: dirs)
+        monkeypatch.setattr(glimmer.metadata, "version", lambda name: "10.0.0")
+        monkeypatch.setattr(glimmer.subprocess, "run", lambda *args, **kwargs: device_report([("cpu", "cpu"), ("gpu", "rocm:0")]))
+
+    return make
+
+
+def test_architecture_names_come_from_kfd_topology(amd_host):
+    amd_host([90402, 90500, 90010, 110000, 90402])
+    assert glimmer.gpu_architectures() == {"gfx942", "gfx950", "gfx90a", "gfx1100"}
+
+
+@pytest.mark.parametrize(("versions", "kernels"), [
+    ([90402], ["gfx942/TensileLibrary_Type_HH_Contraction_gfx942.dat"]),
+    ([110000], ["TensileLibrary_Type_HH_Contraction_gfx1100.dat"]),
+    ([90402, 110000], ["gfx942/Kernels.so-000-gfx942.hsaco", "Kernels.so-000-gfx1100.hsaco"]),
+], ids=["per-arch folder", "named files", "both"])
+def test_gpus_with_rocblas_kernels_serve_on_the_gpu(amd_host, capsys, versions, kernels):
+    amd_host(versions, kernels)
+    assert glimmer.resolve_native_device(load_settings({"native_device": "auto"})).native_device == "gpu"
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(("versions", "kernels", "missing"), [
+    ([90500], [], "gfx950; install rocm-sdk-device-gfx950==10.0.0"),
+    ([90500], ["gfx942/Kernels.so-000-gfx942.hsaco"], "gfx950; install rocm-sdk-device-gfx950==10.0.0"),
+    ([90402, 90500], ["gfx942/Kernels.so-000-gfx942.hsaco"], "gfx950; install rocm-sdk-device-gfx950==10.0.0"),
+    ([90402, 110000], [], "gfx1100, gfx942; install rocm-sdk-device-gfx1100==10.0.0 and rocm-sdk-device-gfx942==10.0.0"),
+], ids=["none installed", "wrong architecture", "one of two", "both missing"])
+def test_missing_rocblas_kernels_fall_back_to_the_cpu_or_refuse(amd_host, capsys, versions, kernels, missing):
+    amd_host(versions, kernels)
+    assert glimmer.resolve_native_device(load_settings({"native_device": "auto"})).native_device == "cpu"
+    err = capsys.readouterr().err
+    assert f"no GPU for the native worker (the ROCm runtime has no rocBLAS kernels for {missing} from AMD's package index)" in err
+    assert "serving on the CPU" in err
+    with pytest.raises(ValueError, match=f"cannot use the GPU: the ROCm runtime has no rocBLAS kernels for {missing}"):
+        glimmer.resolve_native_device(load_settings({"native_device": "gpu"}))
+
+
+@pytest.mark.parametrize("case", ["system rocm", "unreadable topology"])
+def test_kernel_check_applies_only_to_the_runtime_wheels_on_a_readable_host(amd_host, tmp_path, monkeypatch, case):
+    amd_host([90500], runtime="system" if case == "system rocm" else "wheels")
+    if case == "unreadable topology":
+        monkeypatch.setattr(glimmer, "KFD_TOPOLOGY", tmp_path / "no-kfd")
+    assert glimmer.resolve_native_device(load_settings({"native_device": "auto"})).native_device == "gpu"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads files with mode 000")
+@pytest.mark.parametrize(("kernels", "chosen"), [
+    (["gfx942/Kernels.so-000-gfx942.hsaco"], "gpu"),
+    ([], "cpu"),
+], ids=["readable gpu has kernels", "readable gpu lacks kernels"])
+def test_unreadable_topology_nodes_are_skipped(amd_host, tmp_path, capsys, kernels, chosen):
+    # In a container, the nodes of GPUs not assigned to the job refuse reads (EPERM).
+    amd_host([90402, 90500], kernels)
+    (tmp_path / "kfd/2/properties").chmod(0)
+    assert glimmer.gpu_architectures() == {"gfx942"}
+    assert glimmer.resolve_native_device(load_settings({"native_device": "auto"})).native_device == chosen
+    if chosen == "cpu":
+        assert "no rocBLAS kernels for gfx942; install rocm-sdk-device-gfx942==10.0.0" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads files with mode 000")
+def test_no_readable_topology_node_skips_the_check(amd_host, tmp_path):
+    amd_host([90402, 90500])
+    for node in (tmp_path / "kfd").glob("*/properties"):
+        node.chmod(0)
+    assert glimmer.gpu_architectures() == set()
+    assert glimmer.resolve_native_device(load_settings({"native_device": "auto"})).native_device == "gpu"
