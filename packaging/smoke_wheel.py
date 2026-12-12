@@ -20,15 +20,17 @@ ROOT = Path(__file__).resolve().parents[1]
 def check_model(model: Path) -> Path:
     """Validate on the runner before building; keep HF snapshot symlinks intact."""
     if not model.is_absolute():
-        raise ValueError("--model must be an absolute path to a local .pte or export directory")
+        raise ValueError("--model must be an absolute path to a local .pte, .ptn or export directory")
     if model.is_dir():
-        programs = [file for file in model.glob("*.pte") if file.is_file()]
+        # A .ptn's DFlash drafts sit beside it but are not models.
+        programs = [file for file in model.iterdir() if file.is_file() and file.suffix in (".pte", ".ptn")
+                    and file.name not in ("dflash.ptn", "dflash2.ptn")]
         if len(programs) != 1:
-            raise ValueError(f"Expected one .pte directly in {model}, found {len(programs)}; specify the file instead")
+            raise ValueError(f"Expected one .pte or .ptn directly in {model}, found {len(programs)}; specify the file instead")
         model = programs[0]
-    if model.suffix != ".pte" or not model.is_file() or not model.stat().st_size:
-        raise ValueError(f"Expected a non-empty local .pte file: {model}")
-    if sys.platform == "linux":
+    if model.suffix not in (".pte", ".ptn") or not model.is_file() or not model.stat().st_size:
+        raise ValueError(f"Expected a non-empty local .pte or .ptn file: {model}")
+    if sys.platform == "linux" and model.suffix == ".pte":
         data = model.with_name("aoti_cuda_blob.ptd")
         if not data.is_file() or not data.stat().st_size:
             raise ValueError(f"CUDA export requires a non-empty {data} beside the PTE")
@@ -115,7 +117,7 @@ def run(output: Path, model: Path) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path("reports/live"))
-    parser.add_argument("--model", required=True, type=Path, help="absolute path to a local .pte or export directory")
+    parser.add_argument("--model", required=True, type=Path, help="absolute path to a local .pte, .ptn or export directory")
     parser.add_argument("--check-model-only", action="store_true", help="validate the local export before building the wheel")
     args = parser.parse_args()
     if args.check_model_only:

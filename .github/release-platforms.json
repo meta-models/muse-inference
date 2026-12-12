@@ -1,16 +1,33 @@
 {
   "darwin-arm64": {
-    "runner": ["self-hosted", "darwin-arm64"],
+    "runner": [
+      "self-hosted",
+      "darwin-arm64"
+    ],
     "workflow": "mac_wheel.yml",
     "wheel_tag": "py3-none-macosx_26_0_arm64",
     "description": "Apple Silicon, Metal",
     "requirements": "macOS 26.2+, Python 3.11+"
   },
   "linux-x86_64-cuda-13_2": {
-    "runner": ["self-hosted", "linux-x86_64-cuda-13_2"],
+    "runner": [
+      "self-hosted",
+      "linux-x86_64-cuda-13_2"
+    ],
     "workflow": "linux_wheel.yml",
     "wheel_tag": "py3-none-manylinux_2_34_x86_64",
     "description": "NVIDIA CUDA 13.2",
     "requirements": "Python 3.11+, glibc 2.34+, CUDA 13.2 driver. The wheel requires x86-64-v2 and Glimmer 1.0 checkpoints require x86-64-v3. Validated on an 80 GB A100."
+  },
+  "linux-x86_64-rocm-10_0": {
+    "runner": [
+      "self-hosted",
+      "linux-x86_64-rocm-10_0"
+    ],
+    "workflow": "rocm_wheel.yml",
+    "wheel_tag": "py3-none-manylinux_2_34_x86_64",
+    "local_version": "rocm10.0",
+    "description": "AMD ROCm 10.0",
+    "requirements": "Python 3.11+, glibc 2.34+, x86-64-v2. AMD GPU driver and the ROCm 10.0 runtime (AMD's packages, including the device package for the GPU's architecture, or a system install); serves on the CPU without them. Served on an AMD MI300X (gfx942)."
   }
 }

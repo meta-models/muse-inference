@@ -16,12 +16,20 @@ on:
         description: Optional extra Linux CUDA runner label (e.g. A100; defaults to MUSE_INFERENCE_CUDA_HARDWARE_LABEL)
         type: string
         required: false
+      rocm-hardware-label:
+        description: Optional extra Linux ROCm runner label (e.g. MI300X; defaults to MUSE_INFERENCE_ROCM_HARDWARE_LABEL)
+        type: string
+        required: false
       metal-model-path:
         description: Absolute local Metal .pte or export directory (or configure MUSE_INFERENCE_METAL_MODEL_PATH)
         type: string
         required: false
       cuda-model-path:
         description: Absolute local CUDA .pte or export directory (or configure MUSE_INFERENCE_CUDA_MODEL_PATH)
+        type: string
+        required: false
+      rocm-model-path:
+        description: Absolute local ROCm .ptn or export directory (or configure MUSE_INFERENCE_ROCM_MODEL_PATH)
         type: string
         required: false
   push:
@@ -82,14 +90,15 @@ jobs:
             echo "::error::Configure at least one required reviewer for the $RELEASE_ENVIRONMENT environment."
             exit 1
           fi
-      - name: Require both smoke model paths for builds
+      - name: Require every smoke model path for builds
         if: ${{ !inputs.publish-to-pypi }}
         env:
           METAL_MODEL: ${{ inputs.metal-model-path || vars.MUSE_INFERENCE_METAL_MODEL_PATH }}
           CUDA_MODEL: ${{ inputs.cuda-model-path || vars.MUSE_INFERENCE_CUDA_MODEL_PATH }}
+          ROCM_MODEL: ${{ inputs.rocm-model-path || vars.MUSE_INFERENCE_ROCM_MODEL_PATH }}
         run: |
-          if [[ "$METAL_MODEL" != /* || "$CUDA_MODEL" != /* ]]; then
-            echo '::error::Both Metal and CUDA smoke models need absolute paths. Supply metal-model-path and cuda-model-path, or set MUSE_INFERENCE_METAL_MODEL_PATH and MUSE_INFERENCE_CUDA_MODEL_PATH.'
+          if [[ "$METAL_MODEL" != /* || "$CUDA_MODEL" != /* || "$ROCM_MODEL" != /* ]]; then
+            echo '::error::Metal, CUDA and ROCm smoke models need absolute paths. Supply metal-model-path, cuda-model-path and rocm-model-path, or set MUSE_INFERENCE_METAL_MODEL_PATH, MUSE_INFERENCE_CUDA_MODEL_PATH and MUSE_INFERENCE_ROCM_MODEL_PATH.'
             exit 1
           fi
       - id: plan
@@ -119,13 +128,27 @@ jobs:
       id-token: write
       attestations: write
 
+  rocm:
+    needs: plan
+    if: ${{ !inputs.publish-to-pypi && contains(fromJSON(needs.plan.outputs.platforms), 'linux-x86_64-rocm-10_0') }}
+    uses: ./.github/workflows/rocm_wheel.yml
+    with:
+      hardware-label: ${{ inputs.rocm-hardware-label || vars.MUSE_INFERENCE_ROCM_HARDWARE_LABEL }}
+      model-path: ${{ inputs.rocm-model-path || vars.MUSE_INFERENCE_ROCM_MODEL_PATH }}
+      gpu: ${{ vars.MUSE_INFERENCE_ROCM_GPU }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+
   collect:
     # No platform is optional: missing/failed builds or tests block publication.
-    needs: [plan, mac, linux]
+    needs: [plan, mac, linux, rocm]
     if: >-
       always() && !cancelled() && !inputs.publish-to-pypi && needs.plan.result == 'success' &&
       (needs.mac.result == 'success' || needs.mac.result == 'skipped') &&
-      (needs.linux.result == 'success' || needs.linux.result == 'skipped')
+      (needs.linux.result == 'success' || needs.linux.result == 'skipped') &&
+      (needs.rocm.result == 'success' || needs.rocm.result == 'skipped')
     runs-on: *mac-runner
     timeout-minutes: 15
     permissions:

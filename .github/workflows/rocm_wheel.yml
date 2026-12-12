@@ -1,0 +1,164 @@
+name: Linux ROCm wheel
+on:
+  workflow_call:
+    inputs:
+      coordinated:
+        type: boolean
+        default: true
+      hardware-label:
+        description: Optional additional GPU label for the ROCm build and tests
+        type: string
+        required: false
+      model-path:
+        type: string
+        required: true
+      gpu:
+        description: Optional GPU architecture the test runner must have, e.g. gfx942 (detected when empty)
+        type: string
+        default: ''
+permissions:
+  contents: read
+env:
+  RELEASE_PLATFORM: linux-x86_64-rocm-10_0
+  ROCM_VERSION: 10.0.0
+  # AMD's packages install from AMD's index only, never beside PyPI.
+  ROCM_INDEX: https://stable.repo.amd.com/rocm/whl-next/
+  CMAKE_BUILD_PARALLEL_LEVEL: '16'
+jobs:
+  build:
+    name: Build linux-x86_64-rocm-10_0
+    runs-on: &rocm-runner >-
+      ${{ fromJSON(inputs.hardware-label && format('["self-hosted","linux-x86_64-rocm-10_0",{0}]', toJSON(inputs.hardware-label))
+          || '["self-hosted","linux-x86_64-rocm-10_0"]') }}
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        # Update the parent first; checkout then syncs and fetches the pinned fork.
+        env: &parent-checkout
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: submodule.recurse
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9
+        with:
+          version: 0.13.0
+          python-version: '3.11'
+          activate-environment: true
+          enable-cache: false
+      - name: Check local ROCm smoke model
+        env:
+          MUSE_INFERENCE_MODEL_PATH: ${{ inputs.model-path }}
+        run: python packaging/smoke_wheel.py --check-model-only --model "$MUSE_INFERENCE_MODEL_PATH"
+      - name: Install the ROCm 10.0 build toolchain
+        run: |
+          uv venv "$RUNNER_TEMP/rocm" --python 3.11
+          uv pip install --python "$RUNNER_TEMP/rocm" --index-url "$ROCM_INDEX" \
+            "rocm-sdk-core==$ROCM_VERSION" "rocm-sdk-libraries==$ROCM_VERSION" "rocm-sdk-devel==$ROCM_VERSION"
+          root=$("$RUNNER_TEMP/rocm/bin/python" -c 'import importlib.util; print(importlib.util.find_spec("_rocm_sdk_devel").submodule_search_locations[0])')
+          echo "ROCM_PATH=$root" >> "$GITHUB_ENV"
+      - name: Build static libzip and collect licenses
+        run: |
+          .github/scripts/build-libzip.sh "$RUNNER_TEMP/libzip"
+          # The wheel bundles the system zlib; its licence is the header comment of zlib.h.
+          sed -n '/^\/\* zlib.h/,/^\*\//p' /usr/include/zlib.h > "$RUNNER_TEMP/zlib-LICENSE.txt"
+          test -s "$RUNNER_TEMP/zlib-LICENSE.txt"
+          {
+            echo "MUSE_INFERENCE_LIBZIP_DIR=$RUNNER_TEMP/libzip/lib64/cmake/libzip"
+            echo "MUSE_INFERENCE_LIBZIP_LICENSE=$RUNNER_TEMP/libzip/share/licenses/libzip/LICENSE"
+            echo "MUSE_INFERENCE_ZLIB_LICENSE=$RUNNER_TEMP/zlib-LICENSE.txt"
+          } >> "$GITHUB_ENV"
+      - name: Build ROCm 10.0 wheel
+        env:
+          MUSE_INFERENCE_NATIVE_BACKEND: rocm
+        run: |
+          source .github/scripts/native-build-cache.sh
+          uv pip install build auditwheel==6.8.2 patchelf==0.19.3.0
+          python -m build --wheel --outdir build/raw-wheel
+          # The ROCm runtime stays on the system; check_wheel enforces the x86-64-v2 baseline.
+          auditwheel repair --plat manylinux_2_34_x86_64 --only-plat --disable-isa-ext-check \
+            --exclude libamdhip64.so.7 --exclude libhipblas.so.3 --exclude librocblas.so.5 \
+            --wheel-dir dist build/raw-wheel/*.whl
+          python packaging/check_wheel.py dist/*.whl
+      - name: Record platform artifact
+        run: python packaging/release.py record --platform '${{ env.RELEASE_PLATFORM }}' dist
+        if: inputs.coordinated
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+        with:
+          subject-path: dist/*.whl
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: muse-inference-${{ env.RELEASE_PLATFORM }}
+          path: |
+            dist/*.whl
+            dist/release.json
+            dist/SHA256SUMS
+          if-no-files-found: error
+  test:
+    name: Test linux-x86_64-rocm-10_0 (Python ${{ matrix.python }})
+    needs: build
+    runs-on: *rocm-runner
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python:
+          - '3.11'
+          - '3.13'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        env: *parent-checkout
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9
+        with:
+          version: 0.13.0
+          python-version: ${{ matrix.python }}
+          activate-environment: true
+          enable-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: muse-inference-${{ env.RELEASE_PLATFORM }}
+          path: dist
+      - name: Verify binary-only installation
+        run: python packaging/check_wheel.py --install dist/*.whl
+      - name: Install the ROCm 10.0 runtime for the runner's GPU
+        env:
+          MUSE_INFERENCE_ROCM_GPU: ${{ inputs.gpu }}
+        run: |
+          arch=$(.github/scripts/rocm-gpu-arch.sh)
+          echo "Runner GPU: $arch"
+          # The device package holds rocBLAS and hipBLASLt's GPU kernels for one architecture.
+          uv pip install --index-url "$ROCM_INDEX" "rocm-sdk-core==$ROCM_VERSION" \
+            "rocm-sdk-libraries==$ROCM_VERSION" "rocm-sdk-device-$arch==$ROCM_VERSION"
+      - name: Install wheel and test dependencies
+        run: |
+          wheels=(dist/*.whl)
+          uv pip install --only-binary=:all: "${wheels[0]}[dev]" patchelf
+      - name: Check rocBLAS has kernels for the runner's GPU
+        run: >-
+          python -I -c "import sys; from muse_inference import glimmer;
+          architectures = glimmer.gpu_architectures();
+          wheels = any(d.parent.name == '_rocm_sdk_libraries' for d in glimmer.rocm_library_dirs());
+          missing = glimmer.missing_rocm_kernels();
+          print('GPU architectures:', ', '.join(sorted(architectures)));
+          sys.exit(missing or ('no readable AMD GPU in KFD topology' if not architectures else None if wheels else 'AMD runtime wheels not found'))"
+      - name: Run full test suite
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+        run: python -m pytest tests -q --junitxml=reports/pytest.xml
+      - name: Smoke test the installed wheel with a live model
+        if: matrix.python == '3.13'
+        run: python packaging/smoke_wheel.py --model "$MUSE_INFERENCE_MODEL_PATH"
+        env:
+          MUSE_INFERENCE_MODEL_PATH: ${{ inputs.model-path }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: test-results-${{ env.RELEASE_PLATFORM }}-${{ matrix.python }}
+          path: reports/
+          if-no-files-found: warn

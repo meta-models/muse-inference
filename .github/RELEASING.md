@@ -99,6 +99,7 @@ GitHub's default `self-hosted` label. Hardware labels are optional and separate:
 | --- | --- | --- |
 | Apple silicon / Metal | `darwin-arm64` | `M2` |
 | Linux / CUDA 13.2 | `linux-x86_64-cuda-13_2` | `A100` |
+| Linux / ROCm 10.0 | `linux-x86_64-rocm-10_0` | `MI300X` |
 
 By default the workflows match any runner with the required platform label.
 To narrow a manual run, pass `-f mac-hardware-label=M2` and/or
@@ -125,6 +126,16 @@ remove it when the build step exits, including on failure. Existing local
 build caches and model weights are not used as cleanup targets. If the runner
 is forcibly killed or loses power, an orphaned `muse-inference-build.*`
 directory can remain; remove it only after confirming no build owns it.
+On the ROCm runner, the build installs ROCm 10.0's toolchain from AMD's package
+index and builds a static libzip, so it needs outbound access to AMD's index and
+libzip.org, plus a C/C++ toolchain, CMake and zlib headers. If the system
+assembler predates AVX-VNNI, set `MUSE_INFERENCE_HOST_COMPILER=rocm-clang`.
+Set `MUSE_INFERENCE_ROCM_MODEL_PATH` to a `.ptn`. The test job reads the
+runner's GPU architecture from KFD topology, installs its AMD device package
+(rocBLAS and hipBLASLt's GPU kernels) and checks those kernels before testing;
+a runner must have one GPU architecture. `MUSE_INFERENCE_ROCM_GPU` is optional
+and, when set, must match it. The ROCm wheel is required for every release,
+like the others.
 Keep any required outbound proxy, with both `no_proxy` and `NO_PROXY`
 including `localhost,127.0.0.1,::1`. Labels route jobs; they do not install or
 validate the hardware or toolchain.

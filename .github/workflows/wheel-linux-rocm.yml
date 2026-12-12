@@ -1,0 +1,27 @@
+name: Build Linux ROCm wheel
+on:
+  workflow_dispatch:
+    inputs:
+      rocm-hardware-label:
+        description: Optional extra GPU label (e.g. MI300X; defaults to MUSE_INFERENCE_ROCM_HARDWARE_LABEL)
+        type: string
+        required: false
+      model-path:
+        description: Absolute ROCm .ptn path or export directory on the ROCm runner host
+        type: string
+        required: true
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+concurrency:
+  group: wheel-linux-rocm-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  rocm:
+    uses: ./.github/workflows/rocm_wheel.yml
+    with:
+      coordinated: false
+      hardware-label: ${{ inputs.rocm-hardware-label || vars.MUSE_INFERENCE_ROCM_HARDWARE_LABEL }}
+      model-path: ${{ inputs.model-path }}
+      gpu: ${{ vars.MUSE_INFERENCE_ROCM_GPU }}

@@ -230,9 +230,13 @@ def test_release_jobs_use_stable_hardware_labels():
 
     platforms = json.loads((ROOT / ".github/release-platforms.json").read_text())
     coordinator = yaml.load((ROOT / ".github/workflows/wheel.yml").read_text(), Loader=yaml.BaseLoader)
-    standalone = yaml.load((ROOT / ".github/workflows/wheel-linux-cuda.yml").read_text(), Loader=yaml.BaseLoader)
+    standalone = {
+        job: yaml.load((ROOT / f".github/workflows/wheel-linux-{key}.yml").read_text(), Loader=yaml.BaseLoader)
+        for job, key in (("linux", "cuda"), ("rocm", "rocm"))
+    }
     for platform, job, key in (("darwin-arm64", "mac", "mac"),
-                               ("linux-x86_64-cuda-13_2", "linux", "cuda")):
+                               ("linux-x86_64-cuda-13_2", "linux", "cuda"),
+                               ("linux-x86_64-rocm-10_0", "rocm", "rocm")):
         entry = platforms[platform]
         required = ["self-hosted", platform]
         assert entry["runner"] == required
@@ -246,8 +250,8 @@ def test_release_jobs_use_stable_hardware_labels():
         default = json.dumps(required, separators=(",", ":"))
         assert f"|| '{default}'" in selector
         assert f"format('{default[:-1]},{{0}}]', toJSON(inputs.hardware-label))" in selector
-        if job == "linux":
-            assert standalone["jobs"]["linux"]["with"]["hardware-label"] == "${{ " + source + " }}"
+        if job in standalone:
+            assert standalone[job]["jobs"][job]["with"]["hardware-label"] == "${{ " + source + " }}"
         else:
             for coordinated in coordinator["jobs"].values():
                 if "uses" not in coordinated:
@@ -259,7 +263,7 @@ def test_release_jobs_use_stable_hardware_labels():
 def test_persistent_runner_checkout_fetches_submodules_only_for_native_builds():
     import yaml
 
-    for filename in ("wheel.yml", "mac_wheel.yml", "linux_wheel.yml"):
+    for filename in ("wheel.yml", "mac_wheel.yml", "linux_wheel.yml", "rocm_wheel.yml"):
         workflow = yaml.load((ROOT / ".github/workflows" / filename).read_text(), Loader=yaml.BaseLoader)
         for name, job in workflow["jobs"].items():
             if "uses" in job:
@@ -277,10 +281,10 @@ def test_workflow_requires_all_tests_before_publish():
     # BaseLoader retains YAML's 'on' key instead of coercing it to boolean True.
     workflow = yaml.load((ROOT / ".github/workflows/wheel.yml").read_text(), Loader=yaml.BaseLoader)
     jobs = workflow["jobs"]
-    assert set(jobs["collect"]["needs"]) == {"plan", "mac", "linux"}
-    assert "needs.mac.result == 'success'" in jobs["collect"]["if"]
-    assert "needs.linux.result == 'success'" in jobs["collect"]["if"]
-    assert set(jobs) == {"plan", "mac", "linux", "collect", "github-release", "promote-pypi"}
+    assert set(jobs["collect"]["needs"]) == {"plan", "mac", "linux", "rocm"}
+    for platform in ("mac", "linux", "rocm"):
+        assert f"needs.{platform}.result == 'success'" in jobs["collect"]["if"]
+    assert set(jobs) == {"plan", "mac", "linux", "rocm", "collect", "github-release", "promote-pypi"}
     checkbox = workflow["on"]["workflow_dispatch"]["inputs"]["publish-to-pypi"]
     assert checkbox["type"] == "boolean" and checkbox["default"] == "false"
     promotion = jobs["promote-pypi"]
@@ -288,7 +292,7 @@ def test_workflow_requires_all_tests_before_publish():
     assert promotion["permissions"]["id-token"] == "write" and promotion["permissions"]["contents"] == "read"
     for condition in ("github.event_name == 'workflow_dispatch'", "inputs.publish-to-pypi", "startsWith(github.ref, 'refs/tags/v')"):
         assert condition in promotion["if"]
-    for job in ("mac", "linux", "collect"):
+    for job in ("mac", "linux", "rocm", "collect"):
         assert "!inputs.publish-to-pypi" in jobs[job]["if"]
     assert not any("promote_pypi.py" in str(job) for name, job in jobs.items() if name != "promote-pypi")
     publisher = jobs["github-release"]
@@ -303,7 +307,8 @@ def test_workflow_requires_all_tests_before_publish():
     assert "required_reviewers" in preflight["run"] and "refs/tags/v" in preflight["if"]
     assert jobs["mac"]["uses"] == "./.github/workflows/mac_wheel.yml"
     assert jobs["linux"]["uses"] == "./.github/workflows/linux_wheel.yml"
-    for job, backend in (("mac", "metal"), ("linux", "cuda")):
+    assert jobs["rocm"]["uses"] == "./.github/workflows/rocm_wheel.yml"
+    for job, backend in (("mac", "metal"), ("linux", "cuda"), ("rocm", "rocm")):
         key = f"{backend}-model-path"
         assert key in workflow["on"]["workflow_dispatch"]["inputs"]
         expected_input = "${{ inputs." + key + " || vars.MUSE_INFERENCE_" + backend.upper() + "_MODEL_PATH }}"
@@ -324,18 +329,19 @@ def test_workflow_requires_all_tests_before_publish():
     assert mac["jobs"]["test"]["strategy"]["matrix"]["python"] == ["3.11", "3.13"]
 
 
-@pytest.mark.parametrize(("metal", "cuda", "allowed"), [
-    ("/models/Metal copy", "/models/CUDA copy", True), ("", "/models/cuda", False),
-    ("/models/metal", "", False), ("relative/metal", "/cuda", False), ("/metal", "relative/cuda", False),
+@pytest.mark.parametrize(("metal", "cuda", "rocm", "allowed"), [
+    ("/models/Metal copy", "/models/CUDA copy", "/models/ROCm copy", True), ("", "/models/cuda", "/rocm", False),
+    ("/models/metal", "", "/rocm", False), ("relative/metal", "/cuda", "/rocm", False),
+    ("/metal", "relative/cuda", "/rocm", False), ("/metal", "/cuda", "", False), ("/metal", "/cuda", "relative/rocm", False),
 ])
-def test_release_plan_needs_two_absolute_smoke_paths(metal, cuda, allowed):
+def test_release_plan_needs_every_absolute_smoke_path(metal, cuda, rocm, allowed):
     import yaml
 
     workflow = yaml.load((ROOT / ".github/workflows/wheel.yml").read_text(), Loader=yaml.BaseLoader)
     step = next(s for s in workflow["jobs"]["plan"]["steps"] if "METAL_MODEL" in s.get("env", {}))
     assert "!inputs.publish-to-pypi" in step["if"]
     result = subprocess.run(["/bin/bash", "-eu", "-c", step["run"]],
-                            env={"METAL_MODEL": metal, "CUDA_MODEL": cuda}, capture_output=True)
+                            env={"METAL_MODEL": metal, "CUDA_MODEL": cuda, "ROCM_MODEL": rocm}, capture_output=True)
     assert (result.returncode == 0) is allowed
 
 
@@ -550,3 +556,70 @@ def test_release_notes_tell_local_version_users_to_upgrade_from_github(release, 
     module.collect(artifacts, candidate, False)
     note = module.github_only_note(module.load_bundle(candidate)["wheels"])
     assert ("`pip install -U muse-inference` replaces them with the next PyPI release" in note) is github_only
+
+
+def test_rocm_release_row_is_github_only_and_built_from_source():
+    import yaml
+
+    entry = json.loads((ROOT / ".github/release-platforms.json").read_text())["linux-x86_64-rocm-10_0"]
+    assert entry["local_version"] == "rocm10.0" and entry["wheel_tag"] == "py3-none-manylinux_2_34_x86_64"
+    workflow = yaml.load((ROOT / ".github/workflows/rocm_wheel.yml").read_text(), Loader=yaml.BaseLoader)
+    steps = workflow["jobs"]["build"]["steps"]
+    build = next(s for s in steps if "python -m build --wheel" in s.get("run", ""))
+    assert build["env"]["MUSE_INFERENCE_NATIVE_BACKEND"] == "rocm"
+    for library in ("libamdhip64.so.7", "libhipblas.so.3", "librocblas.so.5"):
+        assert f"--exclude {library}" in build["run"]
+    assert "python packaging/check_wheel.py dist/*.whl" in build["run"]
+    toolchain = next(s for s in steps if "rocm-sdk-devel" in s.get("run", ""))
+    tests = workflow["jobs"]["test"]["steps"]
+    runtime = next(s for s in tests if "rocm-sdk-device-" in s.get("run", ""))
+    for step in (toolchain, runtime):
+        # AMD's index alone, never added beside PyPI.
+        assert '--index-url "$ROCM_INDEX"' in step["run"] and "extra-index" not in step["run"]
+    # The device package follows the runner's detected GPU; an override must agree with it.
+    assert "arch=$(.github/scripts/rocm-gpu-arch.sh)" in runtime["run"] and '"rocm-sdk-device-$arch==' in runtime["run"]
+    assert runtime["env"]["MUSE_INFERENCE_ROCM_GPU"] == "${{ inputs.gpu }}"
+    assert workflow["on"]["workflow_call"]["inputs"]["gpu"]["default"] == ""
+    for name in ("rocm_wheel.yml", "wheel.yml", "wheel-linux-rocm.yml"):
+        assert "|| 'gfx" not in (ROOT / ".github/workflows" / name).read_text()  # no silent default
+    names = [s.get("name", "") for s in tests]
+    preflight = names.index("Check rocBLAS has kernels for the runner's GPU")
+    assert "missing_rocm_kernels()" in tests[preflight]["run"]
+    assert names.index("Install wheel and test dependencies") < preflight < names.index("Run full test suite")
+    assert workflow["env"]["ROCM_INDEX"] == "https://stable.repo.amd.com/rocm/whl-next/"
+    libzip = (ROOT / ".github/scripts/build-libzip.sh").read_text()
+    assert "sha256sum -c" in libzip and "BUILD_SHARED_LIBS=OFF" in libzip
+
+
+
+@pytest.mark.parametrize(("versions", "override", "result"), [
+    ([90402], "", "gfx942"),
+    ([90402, 90402], "gfx942", "gfx942"),
+    ([90010], "", "gfx90a"),
+    ([110000], "", "gfx1100"),
+    ([90402], "gfx950", "MUSE_INFERENCE_ROCM_GPU is gfx950, but the runner's GPU is gfx942"),
+    ([90402, 90500], "", "several GPU architectures (gfx942 gfx950)"),
+    ([], "", "No readable AMD GPU found"),
+    ([90402, 90500], "unreadable", "gfx942"),
+    ([90402], "all unreadable", "No readable AMD GPU found"),
+])
+def test_rocm_runner_architecture_is_detected(tmp_path, versions, override, result):
+    if "unreadable" in override and os.geteuid() == 0:
+        pytest.skip("root reads files with mode 000")
+    for index, version in enumerate([0, *versions]):
+        (tmp_path / str(index)).mkdir()
+        (tmp_path / str(index) / "properties").write_text(f"cpu_cores_count 4\ngfx_target_version {version}\n")
+    # In a container, the nodes of GPUs not assigned to the job refuse reads (EPERM).
+    if override == "unreadable":
+        (tmp_path / "2" / "properties").chmod(0)
+    if override == "all unreadable":
+        for node in tmp_path.glob("*/properties"):
+            node.chmod(0)
+    if "unreadable" in override:
+        override = ""
+    env = {**os.environ, "KFD_TOPOLOGY": str(tmp_path), "MUSE_INFERENCE_ROCM_GPU": override}
+    proc = subprocess.run([str(ROOT / ".github/scripts/rocm-gpu-arch.sh")], env=env, capture_output=True, text=True)
+    if result.startswith("gfx"):
+        assert (proc.returncode, proc.stdout.strip()) == (0, result)
+    else:
+        assert proc.returncode == 1 and result in proc.stderr

@@ -184,3 +184,19 @@ def test_parallel_failure_stops_other_workers_promptly():
     with pytest.raises(RuntimeError, match="worker failed"):
         smoke.parallel(server, 2, worker, [0, 1])
     assert stopped == [True]
+
+
+def test_local_ptn_smoke_model_needs_no_cuda_data(tmp_path, monkeypatch):
+    check = runpy.run_path(str(Path(__file__).resolve().parents[1] / "packaging/smoke_wheel.py"))["check_model"]
+    monkeypatch.setattr(sys, "platform", "linux")
+    model = tmp_path / "glimmer.ptn"
+    model.write_bytes(b"package")
+    # A DFlash draft beside the model is not a second model.
+    (tmp_path / "dflash.ptn").write_bytes(b"draft")
+    assert check(tmp_path) == check(model) == model
+    (tmp_path / "other.pte").write_bytes(b"program")
+    with pytest.raises(ValueError, match="found 2"):
+        check(tmp_path)
+    (tmp_path / "empty.ptn").touch()
+    with pytest.raises(ValueError, match="non-empty"):
+        check(tmp_path / "empty.ptn")
