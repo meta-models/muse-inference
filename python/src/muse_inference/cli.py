@@ -93,7 +93,7 @@ both override the selected model's defaults. Temperature and max_tokens are set
 by the client on each request.""",
     )
     command.add_argument("--config", type=Path, help="TOML overrides; read only when explicitly supplied")
-    command.add_argument("--model", help="Local .pte file or directory containing one .pte; otherwise use the selected model")
+    command.add_argument("--model", help="Local .pte or .ptn file, or a directory containing one; otherwise use the selected model")
     command.add_argument(
         "--tokenizer", type=tokenizer_folder, metavar="DIR",
         help="Tokenizer folder: an absolute path or a bundled path such as tokenizers/glimmer_1_5",
@@ -120,6 +120,11 @@ by the client on each request.""",
         help=f"Speculative decoding; requires a matching model (default: selected model's mode, otherwise {dflash_mode})",
     )
     command.add_argument("--dflash-n-draft", type=int, help=f"Draft tokens per step; 0 uses the model's maximum (default: {default_value('dflash_n_draft')})")
+    command.add_argument(
+        "--native-device",
+        choices=["auto", "gpu", "cpu"],
+        help=f"Device for .ptn models (default: {default_value('native_device')})",
+    )
     return root
 
 
@@ -186,6 +191,7 @@ def main(argv: list[str] | None = None) -> int:
             if settings.model is None and "tokenizer" not in values and reusable_server(settings, expected_id=values.get("model_id")):
                 return launch_script(None, settings, script, script_args)
         check_platform()
+        pulled = None
         if settings.model:
             model = Path(settings.model)
         else:
@@ -201,6 +207,9 @@ def main(argv: list[str] | None = None) -> int:
         if model is None:
             raise ValueError("Run muse-inference pull glimmer_1_0 or pass --model /path/to/model.pte.")
         model = resolve_model(model)
+        if model.suffix == ".ptn" and settings.dflash and "dflash" not in values and not pulled:
+            # The platform's DFlash default describes a .pte, which carries its own draft.
+            settings = settings.model_copy(update={"dflash": False})
         print(f"Model: {model.absolute()}", file=sys.stderr, flush=True)
         print(
             f"Config: {settings.model_dump_json(exclude={'model'}, indent=2)}",

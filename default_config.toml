@@ -5,7 +5,7 @@
 # the package resources. Worker names refer to executables in the package.
 # Example: muse-inference serve --model /path/model.pte --config ./config.toml
 
-# Local .pte file or directory containing exactly one .pte (not recursive).
+# Local .pte or .ptn file, or a directory containing exactly one (not recursive).
 # Alternatively, pass --model. If neither is set, serve uses
 # the model from the last successful muse-inference pull (without downloading).
 # model = "/absolute/path/to/model.pte"
@@ -40,6 +40,9 @@ prefix_checkpoint_prompt_end = "every"
 
 # Draft proposals per step when DFlash is enabled. 0 uses the exported maximum.
 dflash_n_draft = 7
+
+# Device for .ptn models: "auto" uses the GPU when one is present, else the CPU.
+native_device = "auto"
 
 # Default decoding mode for a local export. A pulled model supplies its own mode.
 [backends.metal]

@@ -273,7 +273,7 @@ def test_default_serve_reports_missing_model(capsys, tmp_path, monkeypatch):
 def test_invalid_model_path_is_reported(tmp_path, name, capsys):
     (tmp_path / "model.json").write_text("{}")
     assert main(["serve", "--model", str(tmp_path / name)]) == 1
-    assert "Expected an existing .pte file" in capsys.readouterr().err
+    assert "Expected an existing .pte or .ptn file" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("contents", [[], ["nested/model.pte"], ["first.pte", "second.pte"]])
@@ -288,7 +288,7 @@ def test_directory_requires_exactly_one_immediate_pte(tmp_path, contents, capsys
         assert "Pass the explicit file with --model" in error
         assert "first.pte" in error and "second.pte" in error
     else:
-        assert "No .pte file found directly" in error
+        assert "No .pte or .ptn file found directly" in error
 
 
 def test_explicit_file_still_works_in_directory_with_multiple_models(tmp_path, monkeypatch):

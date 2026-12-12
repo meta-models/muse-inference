@@ -29,6 +29,7 @@ class Settings(BaseModel):
     prefix_checkpoint_prompt_end: Literal["initial", "every"]
     dflash: bool
     dflash_n_draft: int = Field(ge=0)
+    native_device: Literal["auto", "gpu", "cpu"]
 
 
 def _read_config(path: Path) -> dict:

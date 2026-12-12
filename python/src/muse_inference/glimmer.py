@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import functools
+import io
+import os
 import platform
+import re
+import sys
 from pathlib import Path
 
 from ._pte import has_vision_encoder
@@ -22,8 +28,70 @@ def supports_images(model: Path) -> bool:
         return False
 
 
+NVIDIA_DRIVER = Path("/proc/driver/nvidia/version")
+AMD_DRIVER = Path("/dev/kfd")
+
+
+def _hidden(*names: str) -> str | None:
+    """The first variable that hides every GPU: an empty list or -1."""
+    return next((name for name in names if os.environ.get(name, "unset").strip() in ("", "-1")), None)
+
+
+def gpu_available() -> bool:
+    if platform.system() == "Darwin":
+        return True
+    # NVIDIA or ROCm drivers; the worker exits if it then finds no ggml GPU device.
+    nvidia = NVIDIA_DRIVER.is_file() and not _hidden("CUDA_VISIBLE_DEVICES")
+    # HIP also honors CUDA_VISIBLE_DEVICES.
+    amd = AMD_DRIVER.exists() and not _hidden("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")
+    return nvidia or amd
+
+
+def native_options(settings: Settings) -> list[str]:
+    device = settings.native_device
+    if device == "auto":
+        device = "gpu" if gpu_available() else "cpu"
+        if device == "cpu" and (NVIDIA_DRIVER.is_file() or AMD_DRIVER.exists()):
+            print("The visible-device settings hide every GPU; serving on the CPU.", file=sys.stderr)
+    # The launcher picks the KV cache type per device: F16 on a GPU, F32 on the CPU.
+    return ["--native-device", device]
+
+
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+@functools.cache
+def launcher_help() -> str:
+    """The packaged launcher's help, which lists what its worker build can serve."""
+    # Python 3.14's argparse colors help when the environment forces color, even into a buffer.
+    saved = {name: os.environ.get(name) for name in ("NO_COLOR", "PYTHON_COLORS")}
+    os.environ.update(NO_COLOR="1", PYTHON_COLORS="0")
+    try:
+        from ._vendor.glimmer import serve_batching
+
+        text = io.StringIO()
+        with contextlib.redirect_stdout(text), contextlib.suppress(SystemExit):
+            serve_batching._parse_args(["--help"])
+    except Exception:  # noqa: BLE001 - an unusable launcher serves no .ptn
+        return ""
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+    return ANSI_ESCAPE.sub("", text.getvalue())
+
+
+def native_serving_supported() -> bool:
+    choices = re.search(r"--backend \{([^}]*)\}", launcher_help())
+    return choices is not None and "native" in choices[1].split(",")
+
+
 def server_options(model: Path, settings: Settings) -> list[str]:
     tokenizer = resource_path(settings.tokenizer)
+    native = model.suffix == ".ptn"
+    backend = "native" if native else "cuda" if platform.system() == "Linux" else "mlx"
     options = [
         "--worker-bin",
         str(native_dir() / settings.worker),
@@ -34,7 +102,7 @@ def server_options(model: Path, settings: Settings) -> list[str]:
         "--hf-tokenizer",
         str(tokenizer),
         "--backend",
-        "cuda" if platform.system() == "Linux" else "mlx",
+        backend,
         "--model-id",
         settings.model_id,
         "--max-context",
@@ -56,6 +124,11 @@ def server_options(model: Path, settings: Settings) -> list[str]:
     ]
     if settings.prefix_cache_entries > 0 and settings.prefix_checkpoint_prompt_end == "every":
         options.extend(["--prefix-checkpoint-prompt-end", "every"])
+    if native:
+        # The .ptn holds every weight; DFlash and image input are not supported for .ptn yet.
+        if settings.dflash:
+            print("DFlash is not available for .ptn models yet; serving without it.", file=sys.stderr)
+        return options + native_options(settings)
     if platform.system() == "Linux":
         data = model.with_name("aoti_cuda_blob.ptd")
         if not data.is_file():
@@ -71,6 +144,8 @@ def server_options(model: Path, settings: Settings) -> list[str]:
 def build_app(model: Path, settings: Settings, *, api_dialect: str, evict_idle_sessions: bool):
     from ._vendor.glimmer import serve_batching as serving
 
+    if model.suffix == ".ptn" and not native_serving_supported():
+        raise ValueError("This installation cannot serve .ptn models: its worker lacks ExecuTorch's native backend.")
     options = [*server_options(model, settings), "--api-dialect", api_dialect]
     if evict_idle_sessions:
         options.append("--evict-idle-sessions")

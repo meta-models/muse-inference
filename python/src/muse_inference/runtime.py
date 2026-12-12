@@ -62,21 +62,26 @@ class QueuedRequests:
             await self.app(scope, receive, send)
 
 
+MODEL_SUFFIXES = (".pte", ".ptn")
+
+
 def resolve_model(path: Path) -> Path:
     path = path.expanduser()
     if path.is_dir():
-        models = sorted(file for file in path.iterdir() if file.is_file() and file.suffix == ".pte")
+        models = sorted(
+            file for file in path.iterdir() if file.is_file() and file.suffix in MODEL_SUFFIXES
+        )
         if not models:
-            raise ValueError(f"No .pte file found directly in {path}.")
+            raise ValueError(f"No .pte or .ptn file found directly in {path}.")
         if len(models) > 1:
             raise ValueError(
-                f"Multiple .pte files in {path}. Pass the explicit file with --model:\n"
+                f"Multiple models in {path}. Pass the explicit file with --model:\n"
                 + "\n".join(f"  {file}" for file in models)
             )
         return models[0]
-    if not path.is_file() or path.suffix != ".pte":
+    if not path.is_file() or path.suffix not in MODEL_SUFFIXES:
         raise ValueError(
-            f"Expected an existing .pte file or export directory: {path}.\n"
+            f"Expected an existing .pte or .ptn file or export directory: {path}.\n"
             "Run muse-inference pull --list to choose a model to download, "
             "or use --model /path/to/model.pte for a local file."
         )
