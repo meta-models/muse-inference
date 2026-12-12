@@ -49,7 +49,8 @@ def linux_runtime(provenance: dict, local: str | None, linux: dict) -> frozenset
             raise ValueError("ROCm wheels require rocm_version and gpu_targets provenance")
         if local != f"rocm{version}":
             raise ValueError(f"ROCm {version} wheels must carry the local version rocm{version}")
-        return linux["rocm_runtime_libraries"](version)
+        # A ROCm worker uses the GCC runtime that manylinux_2_34 systems provide.
+        return linux["rocm_runtime_libraries"](version) | linux["CXX_RUNTIME_LIBRARIES"]
     raise ValueError("Linux wheels require CUDA 13.2 provenance, or ROCm provenance and version")
 
 
@@ -67,6 +68,28 @@ def install_environment(environment: Path, root: Path) -> dict[str, str]:
         env.pop(name, None)
     env.update(PATH=str(environment / "bin"), DEVELOPER_DIR=str(root / "no-xcode"))
     return env
+
+
+def check_modules(native: Path, provenance: dict) -> None:
+    """A ROCm wheel's worker loads ggml's CPU and HIP backends from its own directory."""
+    if provenance.get("backend") != "rocm":
+        return
+    rocm = runpy.run_path(str(ROOT / "packaging/rocm.py"))
+    missing = [name for name in rocm["REQUIRED_MODULES"] if not (native / name).is_file()]
+    if missing or provenance.get("ggml_backend_dl") is not True:
+        raise ValueError(f"ROCm wheels need runtime-loaded ggml modules: {', '.join(missing) or 'ggml_backend_dl'}")
+
+
+def check_notices(notices: str, provenance: dict) -> None:
+    """A ROCm wheel's notices cover exactly the third-party code its worker and modules contain."""
+    if provenance.get("backend") != "rocm":
+        return
+    rocm = runpy.run_path(str(ROOT / "packaging/rocm.py"))
+    covered = {header.rsplit("/", 1)[0] for header in re.findall(r"^--- (.+) ---$", notices, re.MULTILINE)}
+    expected = {*rocm["LICENSE_ROOTS"], *rocm["PAYLOAD_LICENSES"], "stb"}
+    if covered != expected:
+        missing, extra = sorted(expected - covered), sorted(covered - expected)
+        raise ValueError(f"ROCm wheel notices differ from its contents: missing {missing}, extra {extra}")
 
 
 def check_wheel(wheel: Path) -> None:
@@ -137,6 +160,8 @@ def check_wheel(wheel: Path) -> None:
             )
             for binary in native.glob("*.so*"):
                 linux_build["check_elf"](binary, bundled=True, system=system)
+            check_modules(native, provenance)
+            check_notices((native / "THIRD_PARTY_NOTICES").read_text(), provenance)
         else:
             architecture = subprocess.check_output(
                 ["lipo", "-archs", str(worker)], text=True

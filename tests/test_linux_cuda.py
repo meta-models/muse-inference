@@ -71,6 +71,14 @@ def test_ldd_missing_symbol_version_is_an_error_at_exit_zero(monkeypatch, stream
         dependencies(Path("worker"))
 
 
+@pytest.mark.parametrize(("name", "variant"), [
+    ("libggml-cpu-haswell.so", True), ("libggml-cpu-x64.so", True), ("libggml-hip.so", False),
+    ("libggml-base.so.1", False), ("muse_glimmer_batching_worker", False), ("libggml-cpu.so", False),
+])
+def test_only_ggml_cpu_variants_may_exceed_the_cpu_baseline(name, variant):
+    assert runpy.run_path(str(ROOT / "packaging/linux.py"))["cpu_variant"](Path(name)) is variant
+
+
 def test_rocm_runtime_library_names_follow_the_release_line():
     names = runpy.run_path(str(ROOT / "packaging/linux.py"))["rocm_runtime_libraries"]
     assert names("6.4") == {"libamdhip64.so.6", "libhipblas.so.2", "librocblas.so.4"}

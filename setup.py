@@ -1,6 +1,7 @@
 """Tag wheels containing an executable as platform-specific, without a Python ABI."""
 
 import json
+import os
 import platform
 import runpy
 import shutil
@@ -117,8 +118,16 @@ readme = readme.replace(
 )
 readme = readme.replace('src="img/', f'src="{repository}/raw/v{version}/img/')
 
+# The ROCm wheel ships on GitHub Releases only, under its own local version.
+local_version = (
+    runpy.run_path(str(root / "packaging/rocm.py"))["LOCAL_VERSION"]
+    if os.environ.get("MUSE_INFERENCE_NATIVE_BACKEND") == "rocm"
+    else None
+)
+
 setup(
     distclass=NativeDistribution,
+    options={"egg_info": {"tag_build": f"+{local_version}"}} if local_version else {},
     cmdclass={"bdist_wheel": PlatformWheel, "build_py": BuildPy, "sdist": SourceDist},
     long_description=readme,
     long_description_content_type="text/markdown",

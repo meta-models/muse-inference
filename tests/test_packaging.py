@@ -77,8 +77,152 @@ def test_linux_wheels_need_complete_backend_provenance(provenance, local, error)
         return
     expected = frozenset()
     if provenance["backend"] == "rocm":
-        expected = linux["rocm_runtime_libraries"](provenance["rocm_version"])
+        expected = linux["rocm_runtime_libraries"](provenance["rocm_version"]) | linux["CXX_RUNTIME_LIBRARIES"]
     assert runtime(provenance, local, linux) == expected
+
+
+ROCM_PAYLOAD = {
+    "repository": "https://example.invalid/executorch.git", "revision": "c" * 40, "rocm_version": "10.0",
+    "gpu_targets": "gfx942", "ggml_backend_dl": True,
+}
+
+
+@pytest.mark.parametrize(("change", "error"), [
+    ({}, None),
+    ({"distribution": "local test build"}, None),
+    ({"rocm_version": "6.4"}, "rocm_version 10.0"),
+    ({"revision": "main"}, "repository, revision"),
+    ({"gpu_targets": ""}, "gpu_targets"),
+    ({"ggml_backend_dl": False}, "ggml_backend_dl"),
+    ("no manifest", "no payload.json"),
+    ("no hip module", "misses runtime-loaded modules: libggml-hip.so"),
+    ("no zlib license", "misses licenses/ for: zlib"),
+])
+def test_rocm_payload_records_its_build(tmp_path, change, error):
+    import json
+
+    root = Path(__file__).resolve().parents[1]
+    provenance = runpy.run_path(str(root / "packaging/stage.py"))["rocm_provenance"]
+    for name in ("libggml-cpu-x64.so", "libggml-hip.so"):
+        (tmp_path / name).write_bytes(b"module")
+    for name in ("libzip", "zlib"):
+        if not (change == "no zlib license" and name == "zlib"):
+            (tmp_path / "licenses" / name).mkdir(parents=True)
+            (tmp_path / "licenses" / name / "LICENSE").write_text(name)
+    if change == "no hip module":
+        (tmp_path / "libggml-hip.so").unlink()
+    if change != "no manifest":
+        (tmp_path / "payload.json").write_text(json.dumps({**ROCM_PAYLOAD, **(change if isinstance(change, dict) else {})}))
+    if error:
+        with pytest.raises(ValueError, match=error):
+            provenance(tmp_path)
+        return
+    recorded = provenance(tmp_path)
+    assert recorded == {key: value for key, value in {**ROCM_PAYLOAD, "backend": "rocm", **change}.items()}
+
+
+@pytest.mark.parametrize(("modules", "provenance", "error"), [
+    (["libggml-cpu-x64.so", "libggml-hip.so"], {"backend": "rocm", "ggml_backend_dl": True}, None),
+    (["libggml-cpu-x64.so"], {"backend": "rocm", "ggml_backend_dl": True}, "libggml-hip.so"),
+    (["libggml-hip.so", "libggml-cpu-haswell.so"], {"backend": "rocm", "ggml_backend_dl": True}, "libggml-cpu-x64.so"),
+    (["libggml-cpu-x64.so", "libggml-hip.so"], {"backend": "rocm"}, "ggml_backend_dl"),
+    ([], {"backend": "cuda", "cuda_version": "13.2"}, None),
+])
+def test_rocm_wheels_carry_their_runtime_loaded_modules(tmp_path, modules, provenance, error):
+    root = Path(__file__).resolve().parents[1]
+    check = runpy.run_path(str(root / "packaging/check_wheel.py"))["check_modules"]
+    for name in modules:
+        (tmp_path / name).write_bytes(b"module")
+    if error:
+        with pytest.raises(ValueError, match=error):
+            check(tmp_path, provenance)
+    else:
+        check(tmp_path, provenance)
+
+
+def rocm_notices(roots):
+    return "\n".join(f"--- {root}/LICENSE ---\n\nlicense text\n" for root in roots)
+
+
+@pytest.mark.parametrize(("change", "error"), [
+    (None, None),
+    ("missing", r"missing \['third-party/gflags'\], extra \[\]"),
+    ("extra", r"missing \[\], extra \['third-party/flatcc'\]"),
+    ("no libzip", r"missing \['libzip'\]"),
+])
+def test_rocm_notices_cover_exactly_the_linked_code(change, error):
+    root = Path(__file__).resolve().parents[1]
+    check = runpy.run_path(str(root / "packaging/check_wheel.py"))["check_notices"]
+    rocm = runpy.run_path(str(root / "packaging/rocm.py"))
+    roots = [*rocm["LICENSE_ROOTS"], *rocm["PAYLOAD_LICENSES"], "stb"]
+    if change == "missing":
+        roots.remove("third-party/gflags")
+    elif change == "extra":
+        roots.append("third-party/flatcc")
+    elif change == "no libzip":
+        roots.remove("libzip")
+    notices = rocm_notices(roots) + "\n--- extension/llm/tokenizers/third-party/pcre2/LICENCE.md ---\n\ntext\n"
+    if error:
+        with pytest.raises(ValueError, match=error):
+            check(notices, {"backend": "rocm"})
+    else:
+        check(notices, {"backend": "rocm"})
+    # Other backends keep their own license rules.
+    check(rocm_notices(["third-party/flatcc"]), {"backend": "cuda", "cuda_version": "13.2"})
+
+
+def test_rocm_build_takes_the_worker_from_a_native_payload(monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    build = runpy.run_path(str(root / "packaging/build_native.py"))
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    monkeypatch.setenv("MUSE_INFERENCE_NATIVE_BACKEND", "rocm")
+    monkeypatch.delenv("MUSE_INFERENCE_NATIVE_PAYLOAD", raising=False)
+    with pytest.raises(RuntimeError, match="Set MUSE_INFERENCE_NATIVE_PAYLOAD"):
+        build["main"]()
+    monkeypatch.setenv("MUSE_INFERENCE_NATIVE_BACKEND", "hip")
+    with pytest.raises(RuntimeError, match="must be cuda or rocm"):
+        build["main"]()
+
+
+@pytest.mark.parametrize(("backend", "suffix"), [("rocm", "+rocm10.0"), ("cuda", ""), (None, "")])
+def test_rocm_build_labels_its_version(tmp_path, monkeypatch, backend, suffix):
+    pytest.importorskip("setuptools")
+    root = Path(__file__).resolve().parents[1]
+    env = {key: value for key, value in os.environ.items() if key != "MUSE_INFERENCE_NATIVE_BACKEND"}
+    if backend:
+        env["MUSE_INFERENCE_NATIVE_BACKEND"] = backend
+    subprocess.run([sys.executable, "setup.py", "-q", "egg_info", "--egg-base", str(tmp_path)],
+                   cwd=root, env=env, check=True, capture_output=True)
+    info = Parser().parsestr(next(tmp_path.glob("*.egg-info/PKG-INFO")).read_text())
+    version = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
+    assert info["Version"] == version + suffix
+
+
+BASE_VERSION = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())["project"]["version"]
+
+
+@pytest.mark.parametrize(("installed", "expected"), [
+    (f"{BASE_VERSION}+rocm10.0", f"{BASE_VERSION}+rocm10.0"), (BASE_VERSION, BASE_VERSION),
+    ("9.9", BASE_VERSION), (None, BASE_VERSION),
+])
+def test_version_includes_the_installed_local_label(monkeypatch, installed, expected):
+    import importlib
+    import importlib.metadata
+
+    import muse_inference
+
+    def version(name):
+        if installed is None:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return installed
+
+    monkeypatch.setattr(importlib.metadata, "version", version)
+    try:
+        assert importlib.reload(muse_inference).__version__ == expected
+    finally:
+        monkeypatch.undo()
+        importlib.reload(muse_inference)
 
 
 @pytest.mark.parametrize("mode", ["wheel", "editable"])

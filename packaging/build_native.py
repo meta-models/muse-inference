@@ -85,12 +85,36 @@ def check_macos(minimum: str) -> None:
             )
 
 
+def package_rocm(*, editable: bool) -> None:
+    """Package the ROCm worker and the ggml modules it loads, built by ExecuTorch's native build."""
+    payload = os.environ.get("MUSE_INFERENCE_NATIVE_PAYLOAD")
+    if not payload:
+        raise RuntimeError(
+            "The ROCm wheel packages the worker and ggml modules from ExecuTorch's native build. "
+            "Set MUSE_INFERENCE_NATIVE_PAYLOAD to that build's output directory."
+        )
+    for tool in ("patchelf", "readelf", "ldd"):
+        if not shutil.which(tool):
+            raise RuntimeError(f"Missing build tool: {tool}. Install the platform toolchain.")
+    source = os.environ.get("MUSE_INFERENCE_EXECUTORCH_SOURCE")
+    if not source:
+        source = runpy.run_path(str(ROOT / "packaging/source.py"))["source_checkout"](editable=editable)
+    staging = runpy.run_path(str(ROOT / "packaging/stage.py"))
+    staging["stage"](Path(source), Path(payload).resolve(), editable=editable)
+
+
 def main(*, editable: bool = False) -> None:
     target = (platform.system(), platform.machine())
     if target not in {("Darwin", "arm64"), ("Linux", "x86_64")}:
         raise RuntimeError(
             "Source installation supports Apple silicon macOS or Linux x86_64 with CUDA."
         )
+    backend = os.environ.get("MUSE_INFERENCE_NATIVE_BACKEND", "cuda")
+    if target[0] == "Linux" and backend not in {"cuda", "rocm"}:
+        raise RuntimeError(f"MUSE_INFERENCE_NATIVE_BACKEND must be cuda or rocm, not {backend!r}")
+    if target[0] == "Linux" and backend == "rocm":
+        package_rocm(editable=editable)
+        return
     cuda = target[0] == "Linux"
     cuda_cache_key = ""
     if cuda:
