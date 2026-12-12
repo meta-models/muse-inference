@@ -74,6 +74,8 @@ Run muse-inference pull --help or muse-inference serve --help for options.""",
 
     dflash = defaults.get("dflash")
     dflash_mode = "on" if dflash is True else "off" if dflash is False else "unavailable"
+    cpu_dflash = defaults.get("native_dflash_on_cpu")
+    cpu_dflash_mode = "on" if cpu_dflash is True else "off" if cpu_dflash is False else "unavailable"
     command = commands.add_parser(
         "serve", help="Start the local server",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -124,6 +126,16 @@ by the client on each request.""",
         "--native-device",
         choices=["auto", "gpu", "cpu"],
         help=f"Device for .ptn models (default: {default_value('native_device')})",
+    )
+    command.add_argument(
+        "--native-dflash-on-cpu", action=argparse.BooleanOptionalAction, default=None,
+        help=f"DFlash for .ptn models on the CPU, where it can be slower (default: {cpu_dflash_mode})",
+    )
+    command.add_argument(
+        "--dflash-draft",
+        metavar="PATH",
+        help="DFlash or DFlash2 draft .ptn for a .ptn model; turns DFlash on unless --no-dflash "
+        "(default: dflash.ptn or dflash2.ptn next to the model)",
     )
     return root
 
@@ -183,6 +195,8 @@ def main(argv: list[str] | None = None) -> int:
             key: value for key, value in vars(args).items()
             if key in Settings.model_fields and value is not None
         })
+        if values.get("dflash_draft") and "dflash" not in values:
+            values["dflash"] = True
         settings = load_settings(values)
         if script is not None:
             from .launch import launch_script, reusable_server
@@ -208,8 +222,12 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("Run muse-inference pull glimmer_1_0 or pass --model /path/to/model.pte.")
         model = resolve_model(model)
         if model.suffix == ".ptn" and settings.dflash and "dflash" not in values and not pulled:
-            # The platform's DFlash default describes a .pte, which carries its own draft.
-            settings = settings.model_copy(update={"dflash": False})
+            # The platform's DFlash default describes a .pte, which carries its own draft;
+            # by default a .ptn uses DFlash only with a draft next to it.
+            from .glimmer import dflash_draft
+
+            if dflash_draft(model, settings) is None:
+                settings = settings.model_copy(update={"dflash": False})
         print(f"Model: {model.absolute()}", file=sys.stderr, flush=True)
         print(
             f"Config: {settings.model_dump_json(exclude={'model'}, indent=2)}",

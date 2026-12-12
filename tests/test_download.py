@@ -15,7 +15,7 @@ from huggingface_hub.errors import (
     RevisionNotFoundError,
 )
 from muse_inference import catalog as model_catalog
-from muse_inference import download, runtime
+from muse_inference import download, glimmer, runtime
 from muse_inference.cli import main
 
 
@@ -1210,4 +1210,98 @@ def test_remove_deletes_a_ptn_export(cached_export, capsys):
     assert main(["pull", "--remove"]) == 0
     assert "Removed artifact: model.ptn" in capsys.readouterr().out
     assert not model.exists() and not model.is_symlink() and not blob.exists()
+    assert other.read_bytes() == b"other"
+
+
+@pytest.fixture
+def dflash_catalog(tmp_path, monkeypatch):
+    path = tmp_path / "dflash-models.yaml"
+    path.write_text("""
+local:
+  backends:
+    metal:
+      platform: darwin-arm64
+      default_variant: glimmer-dflash
+      variants:
+        glimmer-dflash: {repo_id: owner/ptn, revision: abc123, directory: glimmer-dflash, dflash: true, dflash_n_draft: 0, files: [glimmer.ptn, dflash.ptn]}
+        glimmer-dflash2: {repo_id: owner/ptn, revision: abc123, directory: glimmer-dflash2, dflash: true, dflash_n_draft: 0}
+        glimmer-solo: {repo_id: owner/ptn, revision: abc123, directory: glimmer-solo, files: [glimmer.ptn]}
+        glimmer-plain: {repo_id: owner/ptn, revision: abc123, directory: glimmer-plain}
+        glimmer-declared2: {repo_id: owner/ptn, revision: abc123, directory: glimmer-declared2, dflash: true, files: [glimmer.ptn, dflash2.ptn]}
+""")
+    monkeypatch.setenv("MUSE_INFERENCE_CATALOG", str(path))
+    return path
+
+
+@pytest.mark.parametrize(("variant", "fetched"), [
+    # A DFlash variant fetches the one draft serve uses, preferring DFlash over DFlash2.
+    ("glimmer-dflash2", ["glimmer.ptn", "dflash.ptn"]),
+    # A variant without DFlash fetches no draft.
+    ("glimmer-plain", ["glimmer.ptn"]),
+    # A declared list wins: drafts next to the export that it does not name are ignored.
+    ("glimmer-solo", ["glimmer.ptn"]),
+    ("glimmer-declared2", ["glimmer.ptn", "dflash2.ptn"]),
+])
+def test_pull_fetches_only_the_draft_serve_uses(hub, dflash_catalog, variant, fetched):
+    files(hub, *(f"{variant}/{name}" for name in ("glimmer.ptn", "dflash.ptn", "dflash2.ptn")))
+    assert main(["pull", "local", "--variant", variant]) == 0
+    assert [item.args[1] for item in hub.fetch.call_args_list] == [f"{variant}/{name}" for name in fetched]
+
+
+def test_pull_fetches_the_dflash_draft_and_serves_with_it(hub, dflash_catalog, monkeypatch):
+    files(hub, "glimmer-dflash/glimmer.ptn", "glimmer-dflash/dflash.ptn", "glimmer-solo/glimmer.ptn")
+    assert main(["pull", "local"]) == 0
+    assert [item.args[1] for item in hub.fetch.call_args_list] == [
+        "glimmer-dflash/glimmer.ptn",
+        "glimmer-dflash/dflash.ptn",
+    ]
+    model = hub.snapshot / "glimmer-dflash/glimmer.ptn"
+    selected = download.default_model()
+    assert (selected.path, selected.dflash, selected.dflash_n_draft) == (model, True, 0)
+    assert selected.files == ["glimmer.ptn", "dflash.ptn"]
+    monkeypatch.setattr(glimmer, "gpu_available", lambda: True)
+    monkeypatch.setattr(glimmer, "native_dflash_supported", lambda: True)
+    serve = Mock()
+    monkeypatch.setattr(runtime, "serve", serve)
+    assert main(["serve"]) == 0
+    served, settings = serve.call_args.args[:2]
+    assert served == model and settings.dflash and settings.dflash_n_draft == 0
+    options = glimmer.server_options(served, settings)
+    assert options[options.index("--dflash-draft") + 1] == str(model.with_name("dflash.ptn"))
+
+
+def test_discovered_variant_selects_the_model_and_fetches_its_draft(hub, dflash_catalog):
+    files(hub, "glimmer-dflash2/glimmer.ptn", "glimmer-dflash2/dflash2.ptn", "glimmer-dflash2/README.md")
+    assert main(["pull", "local", "--variant", "glimmer-dflash2"]) == 0
+    assert [item.args[1] for item in hub.fetch.call_args_list] == [
+        "glimmer-dflash2/glimmer.ptn",
+        "glimmer-dflash2/dflash2.ptn",
+    ]
+    assert download.default_model().path == hub.snapshot / "glimmer-dflash2/glimmer.ptn"
+
+
+def test_catalog_needs_a_model_besides_its_draft(hub, tmp_path, monkeypatch, capsys):
+    path = tmp_path / "draft-only.yaml"
+    path.write_text("""
+local:
+  default_variant: draft
+  variants:
+    draft:
+      darwin-arm64: {repo_id: owner/ptn, revision: abc123, directory: d, files: [dflash.ptn]}
+""")
+    monkeypatch.setenv("MUSE_INFERENCE_CATALOG", str(path))
+    assert main(["pull", "local"]) == 1
+    assert "exactly one .pte or .ptn" in capsys.readouterr().err
+    hub.api.model_info.assert_not_called()
+
+
+def test_remove_deletes_the_draft_with_its_model(cached_export, capsys):
+    model, blob = cached_export.add("native/model.ptn", "model")
+    draft, draft_blob = cached_export.add("native/dflash.ptn", "draft")
+    other, _ = cached_export.add("solo/model.ptn", "other")
+    cached_export.state.write_text(download.PulledModel(path=model, dflash=True).model_dump_json())
+    assert main(["pull", "--remove"]) == 0
+    assert "Removed artifact: model.ptn" in capsys.readouterr().out
+    for path in (model, blob, draft, draft_blob):
+        assert not path.exists() and not path.is_symlink()
     assert other.read_bytes() == b"other"

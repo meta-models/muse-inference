@@ -14,10 +14,14 @@ from .resources import resource_path
 
 # A .pte runs on its exported backend; a .ptn runs on any device of the native ggml engine.
 MODEL_SUFFIXES = (".pte", ".ptn")
+# DFlash drafts that sit next to a .ptn model, in order of preference.
+DFLASH_DRAFTS = ("dflash.ptn", "dflash2.ptn")
 
 
 def is_model(name: str) -> bool:
-    return PurePosixPath(name).suffix in MODEL_SUFFIXES
+    # A DFlash draft is a .ptn too, but it accompanies the model rather than replacing it.
+    path = PurePosixPath(name)
+    return path.suffix in MODEL_SUFFIXES and path.name not in DFLASH_DRAFTS
 
 
 class ServingProfile(BaseModel):
@@ -32,6 +36,7 @@ class ServingProfile(BaseModel):
 
 class ModelExport(ServingProfile):
     dflash: bool = False
+    dflash_n_draft: int | None = Field(default=None, ge=0)
     context: int | None = Field(default=None, gt=1)
     files: list[str] | None = None
 

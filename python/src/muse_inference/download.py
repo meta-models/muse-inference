@@ -18,7 +18,7 @@ from huggingface_hub.errors import (
 from platformdirs import user_data_path
 from pydantic import model_validator
 
-from .catalog import MODEL_SUFFIXES, ModelExport, ModelSource, is_model, load_catalog
+from .catalog import DFLASH_DRAFTS, MODEL_SUFFIXES, ModelExport, ModelSource, is_model, load_catalog
 from .terminal import print_path
 
 # Hub 2 uses httpx2; Hub 1 uses httpx.
@@ -113,7 +113,7 @@ def _local_export(source: ModelSource) -> tuple[Path, list[Path]] | None:
             filename = _select_model(names, source.directory)
         except ValueError:
             return None
-        required = [snapshot / name for name in _export_files(filename, names)]
+        required = [snapshot / name for name in _export_files(filename, names, dflash=source.dflash)]
     else:
         names = {str(PurePosixPath(source.directory) / name): None for name in source.files}
         filename = _select_model(names, source.directory)
@@ -202,8 +202,8 @@ def remove_model(version: str | None = None, variant: str | None = None) -> Path
         model, paths = local
     elif selected is not None:
         model = selected.path
-        # Older selections only recorded the PTE, with these two possible sidecars.
-        names = selected.files or [model.name, "pos_embed.bin", "aoti_cuda_blob.ptd"]
+        # Older selections only recorded the model file; remove any companion pulled with it.
+        names = selected.files or [model.name, *COMPANIONS, *DFLASH_DRAFTS]
         paths = [model.with_name(name) for name in names]
     else:
         print("No model selected. Nothing to remove.")
@@ -268,8 +268,15 @@ def _delete_export(model: Path, paths: set[Path]) -> None:
         print("Shared data still used by other downloads was kept.")
 
 
-def _export_files(model: str, files: dict[str, int | None]) -> list[str]:
-    companions = [str(PurePosixPath(model).with_name(name)) for name in ("pos_embed.bin", "aoti_cuda_blob.ptd")]
+COMPANIONS = ("pos_embed.bin", "aoti_cuda_blob.ptd")
+
+
+def _export_files(model: str, files: dict[str, int | None], *, dflash: bool = False) -> list[str]:
+    companions = [str(PurePosixPath(model).with_name(name)) for name in COMPANIONS]
+    if dflash:
+        # Serve uses one draft, preferring DFlash over DFlash2.
+        drafts = [str(PurePosixPath(model).with_name(name)) for name in DFLASH_DRAFTS]
+        companions.extend(next(([draft] for draft in drafts if draft in files), []))
     return [model, *[name for name in companions if name in files]]
 
 
@@ -316,10 +323,12 @@ def pull(version: str, variant: str | None = None, force: bool = False) -> Path:
         info = HfApi().model_info(repo_id, revision=source.revision, files_metadata=True)
         files = {file.rfilename: file.size for file in info.siblings}
         filename = _select_model(files, source.directory)
-        required = _export_files(filename, files)
+        required = _export_files(filename, files, dflash=source.dflash)
         if source.files is not None:
             declared = [str(PurePosixPath(source.directory) / name) for name in source.files]
-            if not set(required).issubset(declared) or any(name not in files for name in declared):
+            # The declared list names the draft to fetch, if any; other drafts next to it are ignored.
+            undeclared = {name for name in set(required) - set(declared) if PurePosixPath(name).name not in DFLASH_DRAFTS}
+            if undeclared or any(name not in files for name in declared):
                 raise ValueError(f"Model catalog files do not match export {source.directory!r}.")
             required = [filename, *[name for name in declared if name != filename]]
 

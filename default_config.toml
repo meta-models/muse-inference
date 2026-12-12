@@ -44,6 +44,13 @@ dflash_n_draft = 7
 # Device for .ptn models: "auto" uses the GPU when one is present, else the CPU.
 native_device = "auto"
 
+# DFlash for .ptn models on the CPU, where it can be slower than plain decoding.
+native_dflash_on_cpu = false
+
+# DFlash or DFlash2 draft .ptn for a .ptn model. Without it, serve looks for
+# dflash.ptn or dflash2.ptn next to the model. Setting it turns DFlash on.
+# dflash_draft = "/absolute/path/to/dflash.ptn"
+
 # Default decoding mode for a local export. A pulled model supplies its own mode.
 [backends.metal]
 dflash = true

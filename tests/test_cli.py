@@ -326,3 +326,109 @@ def test_invalid_configuration_is_rejected(tmp_path, setting):
     path.write_text(setting)
     with pytest.raises(ValueError):
         load_settings({}, path)
+
+
+@pytest.fixture
+def serve_with_startup_error(tmp_path, monkeypatch):
+    """Run the real server on a free port with an app whose startup raises `error`."""
+    import sys
+    import types
+    from contextlib import asynccontextmanager
+
+    from fastapi import FastAPI
+    from muse_inference import glimmer, runtime
+
+    class WorkerError(RuntimeError):
+        pass
+
+    names = ("_vendor", "_vendor.llm_server", "_vendor.llm_server.hud", "_vendor.llm_server.hud.metrics", "_vendor.llm_server.worker_client")
+    modules = {name: types.ModuleType(f"muse_inference.{name}") for name in names}
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    modules["_vendor.llm_server.hud.metrics"].Metrics = Mock
+    modules["_vendor.llm_server.worker_client"].WorkerError = WorkerError
+    settings = load_settings({})
+    (tmp_path / settings.worker).touch()
+    monkeypatch.setattr(runtime, "native_dir", lambda: tmp_path)
+
+    def serve(error):
+        @asynccontextmanager
+        async def lifespan(app):
+            raise error
+            yield
+
+        app = FastAPI(lifespan=lifespan)
+        app.state.telemetry = None
+        monkeypatch.setattr(glimmer, "build_app", lambda *args, **kwargs: app)
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            runtime.serve(tmp_path / "model.ptn", settings, listener)
+
+    return serve, WorkerError
+
+
+def test_worker_stopping_at_startup_is_reported_in_one_line(serve_with_startup_error, capsys):
+    import logging
+
+    serve, WorkerError = serve_with_startup_error
+    with pytest.raises(ValueError, match=r"^worker exited during startup \(exit code 1\)$"):
+        serve(WorkerError("worker exited during startup (exit code 1)"))
+    error = capsys.readouterr().err
+    assert "Traceback" not in error and "Application startup failed" not in error
+    assert logging.getLogger("uvicorn.error").filters == []
+
+
+def test_other_startup_errors_keep_the_server_traceback(serve_with_startup_error, capsys):
+    serve, _ = serve_with_startup_error
+    with pytest.raises(SystemExit):
+        serve(RuntimeError("broken adapter"))
+    error = capsys.readouterr().err
+    assert "Traceback" in error and "broken adapter" in error and "Application startup failed" in error
+
+
+def test_cli_exits_1_on_a_worker_startup_error(tmp_path, monkeypatch, capsys):
+    from muse_inference import runtime
+
+    model = tmp_path / "model.ptn"
+    model.write_bytes(b"ptn")
+    monkeypatch.setattr(runtime, "serve", Mock(side_effect=ValueError("worker exited during startup (exit code 1)")))
+    assert main(["serve", "--model", str(model)]) == 1
+    assert capsys.readouterr().err.endswith("muse-inference: worker exited during startup (exit code 1)\n")
+
+
+@pytest.mark.parametrize("worker", [True, False])
+def test_a_server_that_returns_after_a_failed_startup_still_fails(serve_with_startup_error, monkeypatch, worker):
+    import asyncio
+    import contextlib
+
+    import uvicorn
+
+    class ReturningServer:
+        """uvicorn releases whose run() returns, instead of exiting, when startup fails."""
+
+        def __init__(self, config):
+            self.config, self.started = config, False
+
+        def run(self, sockets=None):
+            async def startup():
+                pending = [{"type": "lifespan.startup"}]
+
+                async def receive():
+                    return pending.pop(0) if pending else {"type": "lifespan.shutdown"}
+
+                async def send(message):
+                    pass
+
+                with contextlib.suppress(Exception):
+                    await self.config.app({"type": "lifespan", "asgi": {"version": "3.0"}, "state": {}}, receive, send)
+
+            asyncio.run(startup())
+
+    monkeypatch.setattr(uvicorn, "Server", ReturningServer)
+    serve, WorkerError = serve_with_startup_error
+    if worker:
+        with pytest.raises(ValueError, match=r"^worker exited during startup \(exit code 1\)$"):
+            serve(WorkerError("worker exited during startup (exit code 1)"))
+    else:
+        with pytest.raises(SystemExit) as stopped:
+            serve(RuntimeError("broken adapter"))
+        assert stopped.value.code == 3

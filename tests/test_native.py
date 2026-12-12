@@ -1,8 +1,10 @@
 """Serve .ptn models through the native worker backend."""
 import platform
+from unittest.mock import Mock
 
 import pytest
 from muse_inference import glimmer, runtime
+from muse_inference.cli import main
 from muse_inference.config import load_settings
 
 
@@ -31,7 +33,7 @@ def test_ptn_runs_native_without_pte_companions(tmp_path, monkeypatch, capsys):
     assert flag(options, "--native-device") == "gpu"
     for absent in ("--data-path", "--pos-embed-path", "--dflash", "--native-kv-dtype"):
         assert absent not in options
-    assert "DFlash is not available for .ptn models yet" in capsys.readouterr().err
+    assert "DFlash needs dflash.ptn or dflash2.ptn next to glimmer.ptn" in capsys.readouterr().err
 
 
 def test_cpu_keeps_the_worker_kv_default(tmp_path, monkeypatch):
@@ -54,6 +56,177 @@ def test_pte_keeps_its_backend(tmp_path, monkeypatch):
     options = glimmer.server_options(tmp_path / "model.pte", load_settings({}))
     assert flag(options, "--backend") == "mlx"
     assert "--native-device" not in options
+
+
+@pytest.fixture
+def ptn_with_draft(tmp_path, monkeypatch):
+    monkeypatch.setattr(glimmer, "native_dflash_supported", lambda: True)
+    model = tmp_path / "glimmer.ptn"
+    model.write_bytes(b"ptn")
+    return model
+
+
+@pytest.mark.parametrize(
+    ("drafts", "chosen"),
+    [(["dflash.ptn"], "dflash.ptn"), (["dflash2.ptn"], "dflash2.ptn"), (["dflash2.ptn", "dflash.ptn"], "dflash.ptn")],
+)
+def test_gpu_dflash_passes_the_draft_next_to_the_model(ptn_with_draft, monkeypatch, capsys, drafts, chosen):
+    monkeypatch.setattr(glimmer, "gpu_available", lambda: True)
+    for name in drafts:
+        (ptn_with_draft.parent / name).write_bytes(b"draft")
+    options = glimmer.server_options(ptn_with_draft, load_settings({"dflash": True, "dflash_n_draft": 0}))
+    assert "--dflash" in options
+    assert flag(options, "--dflash-n-draft") == "0"
+    assert flag(options, "--dflash-draft") == str(ptn_with_draft.parent / chosen)
+    assert "--dflash-on-cpu" not in options
+    assert flag(options, "--native-device") == "gpu"
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"dflash": True}, "DFlash needs dflash.ptn or dflash2.ptn next to glimmer.ptn, or --dflash-draft; serving without it."),
+        ({"dflash": True, "native_device": "cpu"}, "DFlash is off on the CPU"),
+    ],
+)
+def test_dflash_falls_back_to_plain_decoding_with_one_line(ptn_with_draft, monkeypatch, capsys, overrides, message):
+    monkeypatch.setattr(glimmer, "gpu_available", lambda: True)
+    if overrides.get("native_device") == "cpu":
+        (ptn_with_draft.parent / "dflash.ptn").write_bytes(b"draft")
+    options = glimmer.server_options(ptn_with_draft, load_settings(overrides))
+    for absent in ("--dflash", "--dflash-draft", "--dflash-on-cpu"):
+        assert absent not in options
+    error = capsys.readouterr().err
+    assert message in error and error.count("\n") == 1
+
+
+def test_cpu_dflash_is_an_explicit_opt_in(ptn_with_draft, monkeypatch):
+    monkeypatch.setattr(glimmer, "gpu_available", lambda: False)
+    (ptn_with_draft.parent / "dflash2.ptn").write_bytes(b"draft")
+    options = glimmer.server_options(
+        ptn_with_draft, load_settings({"dflash": True, "native_dflash_on_cpu": True})
+    )
+    assert flag(options, "--native-device") == "cpu"
+    assert flag(options, "--dflash-draft") == str(ptn_with_draft.parent / "dflash2.ptn")
+    assert "--dflash-on-cpu" in options
+
+
+def test_launcher_without_ptn_dflash_serves_without_it(ptn_with_draft, monkeypatch, capsys):
+    monkeypatch.setattr(glimmer, "gpu_available", lambda: True)
+    monkeypatch.setattr(glimmer, "native_dflash_supported", lambda: False)
+    (ptn_with_draft.parent / "dflash.ptn").write_bytes(b"draft")
+    options = glimmer.server_options(ptn_with_draft, load_settings({"dflash": True}))
+    assert "--dflash" not in options and "--dflash-draft" not in options
+    assert "cannot run DFlash with .ptn models; serving without it." in capsys.readouterr().err
+
+
+def test_dflash_off_ignores_a_present_draft(ptn_with_draft, monkeypatch, capsys):
+    monkeypatch.setattr(glimmer, "gpu_available", lambda: True)
+    (ptn_with_draft.parent / "dflash.ptn").write_bytes(b"draft")
+    options = glimmer.server_options(ptn_with_draft, load_settings({"dflash": False}))
+    assert "--dflash" not in options and "--dflash-draft" not in options
+    assert capsys.readouterr().err == ""
+
+
+def test_capability_reads_the_packaged_launcher_help(monkeypatch):
+    import sys
+    import types
+
+    def install(flags):
+        def parse(argv):
+            assert argv == ["--help"]
+            print("usage: serve_batching " + " ".join(flags))
+            raise SystemExit(0)
+
+        vendor, muse = types.ModuleType("muse_inference._vendor"), types.ModuleType("muse_inference._vendor.glimmer")
+        launcher = types.ModuleType("muse_inference._vendor.glimmer.serve_batching")
+        launcher._parse_args = parse
+        vendor.glimmer, muse.serve_batching = muse, launcher
+        for module in (vendor, muse, launcher):
+            monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    try:
+        for flags, expected in ((["--dflash", "--dflash-draft PATH"], True), (["--dflash"], False)):
+            glimmer.launcher_help.cache_clear()
+            install(flags)
+            assert glimmer.native_dflash_supported() is expected
+        glimmer.launcher_help.cache_clear()
+        monkeypatch.setitem(sys.modules, "muse_inference._vendor.glimmer.serve_batching", None)
+        assert glimmer.native_dflash_supported() is False
+    finally:
+        glimmer.launcher_help.cache_clear()
+
+
+def test_drafts_are_not_models(tmp_path):
+    model = tmp_path / "glimmer.ptn"
+    model.write_bytes(b"ptn")
+    for name in ("dflash.ptn", "dflash2.ptn"):
+        (tmp_path / name).write_bytes(b"draft")
+    assert runtime.resolve_model(tmp_path) == model
+    with pytest.raises(ValueError, match="is a DFlash draft"):
+        runtime.resolve_model(tmp_path / "dflash.ptn")
+
+
+def test_pte_dflash_is_unchanged(tmp_path, monkeypatch):
+    monkeypatch.setattr(platform, "system", lambda: "Darwin")
+    (tmp_path / "dflash.ptn").write_bytes(b"draft")
+    options = glimmer.server_options(tmp_path / "model.pte", load_settings({"dflash": True, "dflash_n_draft": 7}))
+    assert flag(options, "--backend") == "mlx"
+    assert flag(options, "--dflash-n-draft") == "7"
+    for absent in ("--dflash-draft", "--dflash-on-cpu", "--native-device"):
+        assert absent not in options
+
+
+@pytest.mark.parametrize("companion", [True, False])
+def test_explicit_draft_overrides_the_companion_lookup(ptn_with_draft, tmp_path, monkeypatch, capsys, companion):
+    monkeypatch.setattr(glimmer, "gpu_available", lambda: True)
+    if companion:
+        (ptn_with_draft.parent / "dflash.ptn").write_bytes(b"draft")
+    chosen = tmp_path / "drafts" / "other-dflash2.ptn"
+    chosen.parent.mkdir()
+    chosen.write_bytes(b"draft")
+    options = glimmer.server_options(ptn_with_draft, load_settings({"dflash": True, "dflash_draft": str(chosen)}))
+    assert flag(options, "--dflash-draft") == str(chosen)
+    assert capsys.readouterr().err == ""
+
+
+def test_missing_explicit_draft_is_refused(ptn_with_draft, tmp_path, monkeypatch):
+    monkeypatch.setattr(glimmer, "gpu_available", lambda: True)
+    (ptn_with_draft.parent / "dflash.ptn").write_bytes(b"draft")
+    missing = tmp_path / "missing.ptn"
+    with pytest.raises(ValueError, match=f"DFlash draft not found: {missing}"):
+        glimmer.server_options(ptn_with_draft, load_settings({"dflash": True, "dflash_draft": str(missing)}))
+
+
+def test_explicit_draft_is_unused_with_dflash_off(ptn_with_draft, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(glimmer, "gpu_available", lambda: True)
+    settings = load_settings({"dflash": False, "dflash_draft": str(tmp_path / "missing.ptn")})
+    options = glimmer.server_options(ptn_with_draft, settings)
+    assert "--dflash" not in options and "--dflash-draft" not in options
+    assert capsys.readouterr().err == ""
+
+
+def test_explicit_draft_is_refused_for_a_pte(tmp_path, monkeypatch):
+    monkeypatch.setattr(platform, "system", lambda: "Darwin")
+    draft = tmp_path / "dflash.ptn"
+    draft.write_bytes(b"draft")
+    with pytest.raises(ValueError, match="--dflash-draft is for .ptn models"):
+        glimmer.server_options(tmp_path / "model.pte", load_settings({"dflash": True, "dflash_draft": str(draft)}))
+
+
+@pytest.mark.parametrize(("extra", "dflash"), [([], True), (["--no-dflash"], False), (["--dflash"], True)])
+def test_cli_draft_turns_dflash_on_unless_disabled(tmp_path, monkeypatch, extra, dflash):
+    monkeypatch.setattr(runtime.platform, "system", lambda: "Linux")
+    model = tmp_path / "glimmer.ptn"
+    model.write_bytes(b"ptn")
+    draft = tmp_path / "draft.ptn"
+    draft.write_bytes(b"draft")
+    serve = Mock()
+    monkeypatch.setattr(runtime, "serve", serve)
+    assert main(["serve", "--model", str(model), "--dflash-draft", str(draft), *extra]) == 0
+    settings = serve.call_args.args[1]
+    assert settings.dflash is dflash and settings.dflash_draft == str(draft)
 
 
 @pytest.fixture
@@ -155,18 +328,26 @@ def test_launcher_help_is_read_without_color(monkeypatch, colored):
         glimmer.launcher_help.cache_clear()
 
 
-@pytest.mark.parametrize(("args", "dflash"), [([], False), (["--dflash"], True), (["--no-dflash"], False)])
-def test_ptn_ignores_the_platform_dflash_default(tmp_path, monkeypatch, args, dflash):
-    from unittest.mock import Mock
-
-    from muse_inference.cli import main
-
+@pytest.mark.parametrize(("args", "draft", "dflash"), [
+    ([], False, False), ([], True, True), (["--dflash"], False, True), (["--no-dflash"], True, False),
+])
+def test_ptn_uses_the_platform_dflash_default_only_with_a_draft(tmp_path, monkeypatch, args, draft, dflash):
     # The Metal default turns DFlash on; it describes a .pte, which carries its own draft.
     monkeypatch.setattr(runtime.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(runtime.platform, "mac_ver", lambda: ("26.2", (), "arm64"))
     model = tmp_path / "glimmer.ptn"
     model.write_bytes(b"ptn")
+    if draft:
+        (tmp_path / "dflash.ptn").write_bytes(b"draft")
     serve = Mock()
     monkeypatch.setattr(runtime, "serve", serve)
     assert main(["serve", "--model", str(model), *args]) == 0
     assert serve.call_args.args[1].dflash is dflash
+
+
+def test_an_explicit_draft_must_be_a_ptn(ptn_with_draft, tmp_path, monkeypatch):
+    monkeypatch.setattr(glimmer, "gpu_available", lambda: True)
+    draft = tmp_path / "dflash.pte"
+    draft.write_bytes(b"draft")
+    with pytest.raises(ValueError, match="A DFlash draft is a .ptn package"):
+        glimmer.server_options(ptn_with_draft, load_settings({"dflash": True, "dflash_draft": str(draft)}))
