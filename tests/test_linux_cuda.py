@@ -71,6 +71,63 @@ def test_ldd_missing_symbol_version_is_an_error_at_exit_zero(monkeypatch, stream
         dependencies(Path("worker"))
 
 
+def test_rocm_runtime_library_names_follow_the_release_line():
+    names = runpy.run_path(str(ROOT / "packaging/linux.py"))["rocm_runtime_libraries"]
+    assert names("6.4") == {"libamdhip64.so.6", "libhipblas.so.2", "librocblas.so.4"}
+    assert names("7.0") == names("10.0") == {"libamdhip64.so.7", "libhipblas.so.3", "librocblas.so.5"}
+
+
+def fake_elf(monkeypatch, needed, ldd, stderr=""):
+    dynamic = "".join(f" 0x0000000000000001 (NEEDED)             Shared library: [{name}]\n" for name in needed)
+    monkeypatch.setattr(subprocess, "check_output", lambda argv, **kwargs: dynamic)
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(["ldd"], 0, stdout=ldd, stderr=stderr))
+
+
+def test_rocm_runtime_stays_unbundled_only_when_allowed(monkeypatch):
+    stdout = "\tlibamdhip64.so.7 => not found\n\tlibz.so.1 => /native/libz.so.1 (0x00007f0000000000)\n"
+    fake_elf(monkeypatch, ["libamdhip64.so.7", "libz.so.1"], stdout)
+    linux = runpy.run_path(str(ROOT / "packaging/linux.py"))
+    with pytest.raises(ValueError, match="Unresolved native dependency: libamdhip64.so.7"):
+        linux["dependencies"](Path("worker"), isolated=True)
+    allowed = linux["rocm_runtime_libraries"]("10.0")
+    assert linux["dependencies"](Path("worker"), isolated=True, system=allowed) == {"libz.so.1": Path("/native/libz.so.1")}
+
+
+# On a host with ROCm in the loader cache, ldd also lists the ROCm runtime's own dependencies.
+ROCM_CLOSURE = """\tlibamdhip64.so.7 => /opt/rocm/lib/libamdhip64.so.7 (0x00007f0000000000)
+\tlibhsa-runtime64.so.1 => /opt/rocm/lib/libhsa-runtime64.so.1 (0x00007f0000000000)
+\tlibamd_comgr.so.3 => /opt/rocm/lib/libamd_comgr.so.3 (0x00007f0000000000)
+\tlibhipblaslt.so.1 => /opt/rocm/lib/libhipblaslt.so.1 (0x00007f0000000000)
+\tlibdrm_amdgpu.so.1 => /lib64/libdrm_amdgpu.so.1 (0x00007f0000000000)
+\tlibggml-base.so.1 => /native/libggml-base.so.1 (0x00007f0000000000)
+"""
+
+
+def test_a_resolved_rocm_runtime_does_not_count_as_the_wheels_own(monkeypatch):
+    fake_elf(monkeypatch, ["libamdhip64.so.7", "libggml-base.so.1", "libc.so.6"], ROCM_CLOSURE)
+    linux = runpy.run_path(str(ROOT / "packaging/linux.py"))
+    allowed = linux["rocm_runtime_libraries"]("10.0")
+    assert linux["dependencies"](Path("/native/libggml-hip.so"), isolated=True, system=allowed) == {
+        "libggml-base.so.1": Path("/native/libggml-base.so.1"),
+    }
+
+
+@pytest.mark.parametrize(("requirer", "raises"), [("/opt/rocm/lib/libhsa-runtime64.so.1", False), ("/native/libggml-hip.so", True)])
+def test_symbol_versions_are_checked_for_the_wheels_own_files(monkeypatch, requirer, raises):
+    stderr = f"/native/libggml-hip.so: /lib64/libstdc++.so.6: version `GLIBCXX_3.4.32' not found (required by {requirer})\n"
+    fake_elf(monkeypatch, ["libamdhip64.so.7"], ROCM_CLOSURE, stderr)
+    linux = runpy.run_path(str(ROOT / "packaging/linux.py"))
+
+    def check():
+        return linux["dependencies"](Path("/native/libggml-hip.so"), isolated=True, system=linux["rocm_runtime_libraries"]("10.0"))
+
+    if raises:
+        with pytest.raises(ValueError, match="GLIBCXX_3.4.32"):
+            check()
+    else:
+        assert check() == {}
+
+
 @pytest.mark.skipif(platform.system() != "Linux", reason="ELF test")
 @pytest.mark.parametrize("isa", [2, 4])
 def test_native_payload_enforces_x86_64_v2_baseline(tmp_path, isa):
@@ -147,3 +204,38 @@ def test_relocated_worker_finds_its_bundled_library(tmp_path, monkeypatch):
     (relocated / "libfixture.so").unlink()
     with pytest.raises(ValueError, match="Unresolved native dependency"):
         linux["check_elf"](relocated / "worker", bundled=True)
+
+
+def test_a_bundled_provider_too_old_for_a_system_library_is_an_error(monkeypatch):
+    # The loader gives the system library our bundled copy, so its missing version fails the load.
+    stderr = ("/native/libggml-hip.so: /native/libstdc++.so.6: version `GLIBCXX_3.4.32' not found "
+              "(required by /opt/rocm/lib/libamdhip64.so.7)\n")
+    fake_elf(monkeypatch, ["libamdhip64.so.7"], ROCM_CLOSURE, stderr)
+    linux = runpy.run_path(str(ROOT / "packaging/linux.py"))
+    with pytest.raises(ValueError, match="GLIBCXX_3.4.32"):
+        linux["dependencies"](Path("/native/libggml-hip.so"), isolated=True, system=linux["rocm_runtime_libraries"]("10.0"))
+
+
+def test_readelf_runs_in_the_c_locale(monkeypatch):
+    calls = []
+
+    def fake(argv, **kwargs):
+        calls.append((argv[0], kwargs.get("env", {}).get("LC_ALL")))
+        return " 0x0000000000000001 (NEEDED)             Shared library: [libz.so.1]\n" if "-d" in argv else "GLIBCXX_3.4.30"
+
+    monkeypatch.setattr(subprocess, "check_output", fake)
+    monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+    linux = runpy.run_path(str(ROOT / "packaging/linux.py"))
+    assert linux["needed"](Path("/native/worker")) == ["libz.so.1"]
+    linux["provides_cxx_runtime"](Path("/native/libstdc++.so.6"))
+    assert calls == [("readelf", "C"), ("readelf", "C")]
+
+
+def test_system_runtime_libraries_must_not_ship_in_the_wheel(tmp_path):
+    check = runpy.run_path(str(ROOT / "packaging/check_wheel.py"))["check_unbundled"]
+    allowed = runpy.run_path(str(ROOT / "packaging/linux.py"))["rocm_runtime_libraries"]("10.0")
+    (tmp_path / "libggml-base.so.1").write_bytes(b"")
+    check(tmp_path, allowed)
+    (tmp_path / "libamdhip64.so.7").write_bytes(b"")
+    with pytest.raises(ValueError, match="must not ship in the wheel: libamdhip64.so.7"):
+        check(tmp_path, allowed)

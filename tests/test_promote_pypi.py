@@ -23,6 +23,7 @@ COMMIT, PIN = "a" * 40, "b" * 40
 INDEX = f"https://pypi.org/pypi/muse-inference/{VERSION}/json"
 TAGS = {"mac": "py3-none-macosx_26_0_arm64", "linux": "py3-none-manylinux_2_34_x86_64"}
 NAMES = {p: f"muse_inference-{VERSION}-{tag}.whl" for p, tag in TAGS.items()}
+LOCALS = {}  # Platforms published on GitHub only, by their local version label.
 PUBLISH = "https://docs.pypi.org/attestations/publish/v1"
 
 
@@ -33,7 +34,8 @@ def hosted_provenance(identity=WORKFLOW, predicate_type=PUBLISH):
                                                   "attestations": [attestation]}]}
 
 
-def wheel_bytes(platform, *, version=VERSION, pin=PIN):
+def wheel_bytes(platform, *, version=None, pin=PIN):
+    version = version or (f"{VERSION}+{LOCALS[platform]}" if platform in LOCALS else VERSION)
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as archive:
         prefix = f"muse_inference-{VERSION}.dist-info/"
@@ -149,7 +151,8 @@ def promotion(tmp_path, monkeypatch):
     (tmp_path / "pyproject.toml").write_text(f'[project]\nversion = "{VERSION}"\n')
     monkeypatch.setattr(module.release, "ROOT", tmp_path)
     monkeypatch.setattr(module.release, "platforms", lambda: {
-        p: {"wheel_tag": t, "workflow": f"{p}.yml"} for p, t in TAGS.items()
+        p: {"wheel_tag": t, "workflow": f"{p}.yml", **({"local_version": LOCALS[p]} if p in LOCALS else {})}
+        for p, t in TAGS.items()
     })
     for key, value in {
         "GITHUB_EVENT_NAME": "workflow_dispatch", "PUBLISH_TO_PYPI": "true", "GITHUB_REF": REF,
@@ -360,3 +363,34 @@ def test_failed_local_signature_verification_never_uploads(promotion):
     with pytest.raises(subprocess.CalledProcessError):
         module.main()
     assert fake.pypi == {}
+
+
+@pytest.fixture
+def github_only(monkeypatch):
+    """A GitHub-only ROCm wheel that shares the Linux wheel tag under a local version."""
+    monkeypatch.setitem(TAGS, "rocm", TAGS["linux"])
+    monkeypatch.setitem(LOCALS, "rocm", "rocm10.0")
+    monkeypatch.setitem(NAMES, "rocm", f"muse_inference-{VERSION}+rocm10.0-{TAGS['linux']}.whl")
+
+
+@pytest.fixture
+def github_only_promotion(github_only, promotion):
+    return promotion
+
+
+def test_github_only_wheel_is_verified_but_never_uploaded(github_only_promotion):
+    module, fake = github_only_promotion
+    fake.listings = [None, None]
+    module.main()
+    rocm = NAMES["rocm"]
+    assert ("download",) in fake.events and ("builder", rocm) in fake.events
+    assert not [event for event in fake.events if event[1:] == (rocm,) and event[0] != "builder"]
+    assert fake.pypi == {NAMES[p]: fake.assets[NAMES[p]] for p in ("mac", "linux")}
+
+
+def test_github_only_wheel_on_pypi_blocks_promotion(github_only_promotion):
+    module, fake = github_only_promotion
+    fake.pypi = {NAMES["rocm"]: fake.assets[NAMES["rocm"]]}
+    with pytest.raises(ValueError, match="Unexpected or duplicate PyPI file"):
+        module.main()
+    assert not [event for event in fake.events if event[0] in {"sign", "upload"}]

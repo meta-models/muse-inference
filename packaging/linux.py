@@ -17,12 +17,24 @@ SYSTEM_LIBRARIES = {
     "ld-linux-x86-64.so.2",
     "libcuda.so.1",
 }
+# The ROCm runtime comes from the system or AMD's runtime wheels and is never bundled.
+# Its sonames follow the release line; ROCm 10.0's runtime packages keep the 7.x sonames.
+ROCM_RUNTIME_LIBRARIES = {
+    "6": frozenset({"libamdhip64.so.6", "libhipblas.so.2", "librocblas.so.4"}),
+    "7": frozenset({"libamdhip64.so.7", "libhipblas.so.3", "librocblas.so.5"}),
+}
+ROCM_SONAMES = {"6": "6", "7": "7", "10": "7"}
 CXX_RUNTIME_LIBRARIES = {"libstdc++.so.6", "libgcc_s.so.1"}
 CXX_RUNTIME_VERSION = "GLIBCXX_3.4.30"
 
 
+def readelf(*args: str) -> str:
+    """readelf output in the C locale: its labels, which we parse, are translated otherwise."""
+    return subprocess.check_output(["readelf", *args], text=True, env={**os.environ, "LC_ALL": "C"})
+
+
 def provides_cxx_runtime(library: Path) -> bool:
-    versions = subprocess.check_output(["readelf", "--version-info", str(library)], text=True)
+    versions = readelf("--version-info", str(library))
     return CXX_RUNTIME_VERSION in versions
 
 
@@ -34,7 +46,27 @@ def check_cxx_runtime(library: Path) -> None:
         )
 
 
-def dependencies(binary: Path, *, isolated: bool = False) -> dict[str, Path]:
+def rocm_runtime_libraries(version: str) -> frozenset[str]:
+    line = ROCM_SONAMES.get(version.split(".")[0])
+    if line is None:
+        raise ValueError(f"Unknown runtime library names for ROCm {version}")
+    return ROCM_RUNTIME_LIBRARIES[line]
+
+
+def needed(binary: Path) -> list[str]:
+    dynamic = readelf("-d", str(binary))
+    return re.findall(r"\(NEEDED\)\s+Shared library: \[(.+?)\]", dynamic)
+
+
+def dependencies(
+    binary: Path, *, isolated: bool = False, system: set[str] | frozenset[str] = frozenset()
+) -> dict[str, Path]:
+    """Where the loader finds the libraries this binary needs directly, except system ones.
+
+    Bundling and checks follow these edges file by file, never into a system library, so
+    the libraries a system ROCm or CUDA install pulls in never count as the wheel's own.
+    """
+    system = SYSTEM_LIBRARIES | system
     env = os.environ.copy()
     env["LC_ALL"] = "C"
     env.pop("LD_PRELOAD", None)
@@ -43,25 +75,35 @@ def dependencies(binary: Path, *, isolated: bool = False) -> dict[str, Path]:
     result = subprocess.run(
         ["ldd", str(binary)], env=env, capture_output=True, text=True, check=True
     )
+    home = binary.resolve().parent
     for line in (result.stdout + "\n" + result.stderr).splitlines():
         if re.search(r"\bversion .+? not found\b", line):
+            found = re.search(r"(\S+): version .+? not found \(required by (.+?)\)", line)
+            # A system library's own requirements are the system's, unless the library that
+            # fails them is one we bundle: the loader shares one copy of each soname.
+            if found and Path(found[2]).resolve().parent != home and not (
+                "/" in found[1] and Path(found[1]).resolve().parent == home
+            ):
+                continue
             raise ValueError(f"Unresolved native symbol version for {binary}: {line.strip()}")
+    resolved = dict(re.findall(r"^\s*(\S+) => (/.+?) \(0x", result.stdout, re.MULTILINE))
     libraries = {}
-    for line in result.stdout.splitlines():
-        missing = re.match(r"\s*(\S+) => not found", line)
-        if missing and missing[1] not in SYSTEM_LIBRARIES:
-            raise ValueError(f"Unresolved native dependency: {missing[1]} ({binary})")
-        match = re.match(r"\s*(\S+) => (/.+?) \(0x", line)
-        if match and match[1] not in SYSTEM_LIBRARIES:
-            libraries[match[1]] = Path(match[2])
+    for name in needed(binary):
+        if name in system:
+            continue
+        if name not in resolved:
+            raise ValueError(f"Unresolved native dependency: {name} ({binary})")
+        libraries[name] = Path(resolved[name])
     return libraries
 
 
-def check_elf(binary: Path, *, bundled: bool = False) -> None:
-    header = subprocess.check_output(["readelf", "-h", str(binary)], text=True)
+def check_elf(
+    binary: Path, *, bundled: bool = False, system: set[str] | frozenset[str] = frozenset()
+) -> None:
+    header = readelf("-h", str(binary))
     if "Advanced Micro Devices X86-64" not in header or "ELF64" not in header:
         raise ValueError(f"Expected an x86_64 ELF binary: {binary}")
-    notes = subprocess.check_output(["readelf", "--notes", str(binary)], text=True)
+    notes = readelf("--notes", str(binary))
     isa = re.findall(r"x86 ISA needed: ([^\n]+)", notes)
     if any(re.search(r"x86-64-v[3-9]", value) for value in isa):
         raise ValueError(f"Native payload exceeds the x86-64-v2 CPU baseline: {binary}")
@@ -69,12 +111,12 @@ def check_elf(binary: Path, *, bundled: bool = False) -> None:
     for value in re.findall(r"type 0xc0008002 data: ([0-9a-fA-F ]+)", notes):
         if int.from_bytes(bytes.fromhex(value), "little") & ~3:
             raise ValueError(f"Native payload exceeds the x86-64-v2 CPU baseline: {binary}")
-    libraries = dependencies(binary, isolated=bundled)
+    libraries = dependencies(binary, isolated=bundled, system=system)
     if bundled:
         for name, path in libraries.items():
             if path.resolve().parent != binary.resolve().parent:
                 raise ValueError(f"Unbundled native dependency: {name} => {path}")
-        dynamic = subprocess.check_output(["readelf", "-d", str(binary)], text=True)
+        dynamic = readelf("-d", str(binary))
         paths = re.findall(r"\((?:RUNPATH|RPATH)\).*?\[(.*?)\]", dynamic)
         if paths != ["$ORIGIN"]:
             raise ValueError(f"Native runtime must use only $ORIGIN: {binary} ({paths})")

@@ -52,6 +52,18 @@ library target macOS 26.2, which the CLI checks before serving. Python 3.11+ is
 required. ExecuTorch remains pinned by its exact gitlink, not a moving branch.
 The coordinated Linux release uses `py3-none-manylinux_2_34_x86_64`. The separate offline builder targets manylinux 2.28. The release manifest records the exact tag expected for each platform.
 
+A platform row may set `local_version`, for example `rocm10.0`. Its wheel is
+versioned `<version>+<local_version>` and may share a wheel tag with a PyPI row.
+It ships on the GitHub Release with the other wheels and is never promoted to
+PyPI, which refuses local versions. Only Linux rows may set one. Like every
+row, it is required for collection and promotion, so its build gates the
+release. A Linux wheel with ROCm provenance (`backend: rocm`, `rocm_version`,
+`gpu_targets`) must carry the local version `rocm<rocm_version>`; its ROCm
+runtime libraries stay unbundled. Its users install and upgrade from the
+GitHub Release: PEP 440 orders `0.2.0+rocm10.0` above `0.2.0` but below
+`0.2.1`, so `pip install -U muse-inference` would replace it with the next
+PyPI wheel. The release notes say so whenever such a wheel is attached.
+
 Build workflows attest their wheels, including on non-publishing manual runs.
 Verification checks the platform's reusable workflow identity, workflow commit,
 source commit/ref, version, embedded ExecuTorch revision, wheel tag and checksum.

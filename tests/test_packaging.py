@@ -30,6 +30,57 @@ def test_wheel_checker_rejects_legacy_package(tmp_path, prefix):
         check(wheel)
 
 
+@pytest.mark.parametrize(("suffix", "accepted"), [
+    ("+rocm10.0-py3-none-manylinux_2_34_x86_64", True),
+    ("-py3-none-manylinux_2_34_x86_64", True),
+    ("+rocm10.0-py3-none-macosx_26_0_arm64", False),
+    ("+ROCm10.0-py3-none-manylinux_2_34_x86_64", False),
+    ("+rocm10.0.-py3-none-manylinux_2_34_x86_64", False),
+])
+def test_wheel_checker_accepts_local_versions_only_on_linux(tmp_path, suffix, accepted):
+    root = Path(__file__).resolve().parents[1]
+    version = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
+    wheel = tmp_path / f"muse_inference-{version}{suffix}.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        # The legacy package stops the check right after the name.
+        archive.writestr("muse_glimmer/__init__.py", "")
+    check = runpy.run_path(str(root / "packaging/check_wheel.py"))["check_wheel"]
+    with pytest.raises(ValueError, match="obsolete muse_glimmer" if accepted else "Expected muse-inference"):
+        check(wheel)
+
+
+ROCM_PROVENANCE = {"backend": "rocm", "rocm_version": "10.0", "gpu_targets": "gfx942;gfx950;gfx1100"}
+
+
+@pytest.mark.parametrize(("provenance", "local", "error"), [
+    ({"backend": "cuda", "cuda_version": "13.2"}, None, None),
+    (ROCM_PROVENANCE, "rocm10.0", None),
+    ({**ROCM_PROVENANCE, "rocm_version": "6.4", "gpu_targets": "gfx942"}, "rocm6.4", None),
+    ({"backend": "cuda", "cuda_version": "13.2"}, "rocm10.0", "CUDA wheels must not carry a local version"),
+    ({"backend": "cuda", "cuda_version": "12.8"}, None, "CUDA 13.2 provenance"),
+    ({"backend": "metal"}, None, "CUDA 13.2 provenance"),
+    ({"backend": "rocm", "gpu_targets": "gfx942"}, "rocm10.0", "rocm_version and gpu_targets"),
+    ({**ROCM_PROVENANCE, "rocm_version": "10"}, "rocm10", "rocm_version and gpu_targets"),
+    ({**ROCM_PROVENANCE, "gpu_targets": ""}, "rocm10.0", "rocm_version and gpu_targets"),
+    ({**ROCM_PROVENANCE, "gpu_targets": "sm_90"}, "rocm10.0", "rocm_version and gpu_targets"),
+    (ROCM_PROVENANCE, None, "local version rocm10.0"),
+    (ROCM_PROVENANCE, "rocm6.4", "local version rocm10.0"),
+    ({**ROCM_PROVENANCE, "rocm_version": "9.0"}, "rocm9.0", "Unknown runtime library names"),
+])
+def test_linux_wheels_need_complete_backend_provenance(provenance, local, error):
+    root = Path(__file__).resolve().parents[1]
+    runtime = runpy.run_path(str(root / "packaging/check_wheel.py"))["linux_runtime"]
+    linux = runpy.run_path(str(root / "packaging/linux.py"))
+    if error:
+        with pytest.raises(ValueError, match=error):
+            runtime(provenance, local, linux)
+        return
+    expected = frozenset()
+    if provenance["backend"] == "rocm":
+        expected = linux["rocm_runtime_libraries"](provenance["rocm_version"])
+    assert runtime(provenance, local, linux) == expected
+
+
 @pytest.mark.parametrize("mode", ["wheel", "editable"])
 def test_installed_package_uses_its_own_shared_resources(tmp_path, mode):
     root = Path(__file__).resolve().parents[1]

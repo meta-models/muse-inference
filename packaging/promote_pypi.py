@@ -25,7 +25,7 @@ def github_wheels(directory: Path, context: dict, repo: str) -> dict:
     tag = context["ref"].removeprefix("refs/tags/")
     platforms = release.platforms()
     names = {
-        platform: f"muse_inference-{context['version']}-{info['wheel_tag']}.whl"
+        platform: f"muse_inference-{release.wheel_version(context['version'], info)}-{info['wheel_tag']}.whl"
         for platform, info in platforms.items()
     }
     expected = sorted([*names.values(), "SHA256SUMS"])
@@ -43,7 +43,9 @@ def github_wheels(directory: Path, context: dict, repo: str) -> dict:
     if (directory / "SHA256SUMS").read_bytes() != release.checksums(wheels).encode():
         raise ValueError("GitHub Release SHA256SUMS differs from the downloaded wheels")
     release.attest(directory, {**context, "wheels": wheels})
-    return {w["filename"]: w for w in wheels}
+    # The whole release is verified above; GitHub-only wheels stay on the GitHub Release.
+    pypi = release.pypi_platforms()
+    return {w["filename"]: w for w in wheels if w["platform"] in pypi}
 
 
 def require_not_yanked(metadata: dict, label: str) -> None:
@@ -151,7 +153,7 @@ def main() -> None:
         for name, remote in existing.items():
             verify_pypi_file(wheels[name], remote, version, repo, workflow_ref)
         if existing.keys() == wheels.keys():
-            print(f"PyPI {version} already contains the complete, verified GitHub Release")
+            print(f"PyPI {version} already contains every PyPI wheel of the verified GitHub Release")
             return
         for name in wheels:
             if name not in existing:
@@ -163,11 +165,11 @@ def main() -> None:
             if public.keys() == wheels.keys():
                 for name, remote in public.items():
                     verify_pypi_file(wheels[name], remote, version, repo, workflow_ref)
-                print(f"Verified all {len(wheels)} GitHub Release wheels on PyPI {version}")
+                print(f"Verified all {len(wheels)} PyPI wheels of the GitHub Release on PyPI {version}")
                 return
             if attempt + 1 < INDEX_ATTEMPTS:
                 time.sleep(10)
-        raise ValueError("The complete GitHub Release did not appear on PyPI")
+        raise ValueError("The GitHub Release's PyPI wheels did not all appear on PyPI")
 
 
 if __name__ == "__main__":

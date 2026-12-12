@@ -16,6 +16,48 @@ from email.parser import Parser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+LINUX_TAGS = {
+    "py3-none-linux_x86_64",
+    "py3-none-manylinux_2_28_x86_64",
+    "py3-none-manylinux_2_34_x86_64",
+}
+
+
+def parse_name(name: str, version: str) -> tuple[str | None, str]:
+    """Split a wheel name into its optional local version label and its tag."""
+    match = re.fullmatch(
+        rf"muse_inference-{re.escape(version)}(?:\+([a-z0-9]+(?:\.[a-z0-9]+)*))?-(.+)\.whl", name
+    )
+    return (match[1], match[2]) if match else (None, "")
+
+
+def linux_runtime(provenance: dict, local: str | None, linux: dict) -> frozenset[str]:
+    """Libraries a Linux wheel may load from the system, given its backend's provenance."""
+    backend = provenance.get("backend")
+    if backend == "cuda" and local is not None:
+        raise ValueError("CUDA wheels must not carry a local version")
+    if backend == "cuda" and provenance.get("cuda_version") == "13.2":
+        return frozenset()
+    if backend == "rocm":
+        version, targets = provenance.get("rocm_version"), provenance.get("gpu_targets")
+        if not (
+            isinstance(version, str)
+            and re.fullmatch(r"\d+\.\d+", version)
+            and isinstance(targets, str)
+            and re.fullmatch(r"gfx[0-9a-z]+(?:;gfx[0-9a-z]+)*", targets)
+        ):
+            raise ValueError("ROCm wheels require rocm_version and gpu_targets provenance")
+        if local != f"rocm{version}":
+            raise ValueError(f"ROCm {version} wheels must carry the local version rocm{version}")
+        return linux["rocm_runtime_libraries"](version)
+    raise ValueError("Linux wheels require CUDA 13.2 provenance, or ROCm provenance and version")
+
+
+def check_unbundled(native: Path, system: frozenset[str]) -> None:
+    """The libraries a wheel loads from the system must not also ship inside it."""
+    shipped = sorted(name for name in system if (native / name).exists())
+    if shipped:
+        raise ValueError(f"System runtime libraries must not ship in the wheel: {', '.join(shipped)}")
 
 
 def install_environment(environment: Path, root: Path) -> dict[str, str]:
@@ -32,15 +74,12 @@ def check_wheel(wheel: Path) -> None:
     minimum = project["tool"]["muse-inference"]["macos-deployment-target"]
     version = project["project"]["version"]
     target = tuple(map(int, minimum.split(".")))
-    cuda_tags = {
-        "py3-none-linux_x86_64",
-        "py3-none-manylinux_2_28_x86_64",
-        "py3-none-manylinux_2_34_x86_64",
-    }
-    candidate_tag = wheel.name.removeprefix(f"muse_inference-{version}-").removesuffix(".whl")
-    cuda = candidate_tag in cuda_tags
-    tag = candidate_tag if cuda else f"py3-none-macosx_{target[0]}_0_arm64"
-    if wheel.name != f"muse_inference-{version}-{tag}.whl":
+    local, candidate_tag = parse_name(wheel.name, version)
+    linux = candidate_tag in LINUX_TAGS
+    tag = candidate_tag if linux else f"py3-none-macosx_{target[0]}_0_arm64"
+    # Only Linux GPU backends ship local-version wheels, and only on GitHub Releases.
+    full_version = f"{version}+{local}" if local and linux else version
+    if wheel.name != f"muse_inference-{full_version}-{tag}.whl":
         raise ValueError(f"Expected muse-inference {version} ({tag}), got {wheel.name}")
     with zipfile.ZipFile(wheel) as archive, tempfile.TemporaryDirectory() as directory:
         # Setuptools can place the package at the root or under .data/purelib.
@@ -57,7 +96,7 @@ def check_wheel(wheel: Path) -> None:
         package = worker_name.rsplit("/_native/", 1)[0]
         for name in (
             "_native/muse_glimmer_batching_worker",
-            *(() if cuda else ("_native/mlx.metallib",)),
+            *(() if linux else ("_native/mlx.metallib",)),
             "_native/THIRD_PARTY_NOTICES",
             "_vendor/LICENSE",
             "_vendor/glimmer/serve_batching.py",
@@ -83,19 +122,21 @@ def check_wheel(wheel: Path) -> None:
             raise ValueError("Packaged worker is not executable")
         worker = Path(directory) / "worker"
         worker.write_bytes(archive.read(info))
-        if cuda:
+        if linux:
+            linux_build = runpy.run_path(str(ROOT / "packaging/linux.py"))
+            system = linux_runtime(provenance, local, linux_build)
             native = Path(directory) / "native"
             native.mkdir()
             for name in archive.namelist():
                 if name.startswith(f"{package}/_native/") and not name.endswith("/"):
                     filename = name.rsplit("/", 1)[1]
                     (native / filename).write_bytes(archive.read(name))
-            linux = runpy.run_path(str(ROOT / "packaging/linux.py"))
-            linux["check_elf"](native / "muse_glimmer_batching_worker", bundled=True)
+            check_unbundled(native, system)
+            linux_build["check_elf"](
+                native / "muse_glimmer_batching_worker", bundled=True, system=system
+            )
             for binary in native.glob("*.so*"):
-                linux["check_elf"](binary, bundled=True)
-            if provenance.get("backend") != "cuda" or provenance.get("cuda_version") != "13.2":
-                raise ValueError("Linux wheels require CUDA 13.2 provenance")
+                linux_build["check_elf"](binary, bundled=True, system=system)
         else:
             architecture = subprocess.check_output(
                 ["lipo", "-archs", str(worker)], text=True
@@ -123,7 +164,7 @@ def check_wheel(wheel: Path) -> None:
             raise ValueError("Wheel metadata and filename tags disagree")
         metadata = metadata.removesuffix("WHEEL") + "METADATA"
         distribution = Parser().parsestr(archive.read(metadata).decode())
-        if distribution["Name"] != "muse-inference" or distribution["Version"] != version:
+        if distribution["Name"] != "muse-inference" or distribution["Version"] != full_version:
             raise ValueError("Wheel metadata and release version disagree")
     print(f"Verified {wheel.name}: native payload and bundled dependencies.")
 
