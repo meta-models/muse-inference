@@ -9,11 +9,16 @@ from pathlib import Path, PurePosixPath
 
 import httpx
 from huggingface_hub import CacheNotFound, HfApi, hf_hub_download, scan_cache_dir, snapshot_download
-from huggingface_hub.errors import LocalEntryNotFoundError
+from huggingface_hub.errors import (
+    GatedRepoError,
+    LocalEntryNotFoundError,
+    RepositoryNotFoundError,
+    RevisionNotFoundError,
+)
 from platformdirs import user_data_path
 from pydantic import model_validator
 
-from .catalog import ModelExport, ModelSource, load_catalog
+from .catalog import MODEL_SUFFIXES, ModelExport, ModelSource, is_model, load_catalog
 from .terminal import print_path
 
 # Hub 2 uses httpx2; Hub 1 uses httpx.
@@ -28,7 +33,7 @@ class PulledModel(ModelExport):
 
     @model_validator(mode="after")
     def selected_export(self):
-        if self.files is not None and (self.path.name not in self.files or self.path.suffix != ".pte"):
+        if self.files is not None and (self.path.name not in self.files or self.path.suffix not in MODEL_SUFFIXES):
             raise ValueError("Selected model path must match the declared export")
         return self
 
@@ -215,7 +220,7 @@ def _delete_export(model: Path, paths: set[Path]) -> None:
         (p for p in model.parents if p.name == "snapshots" and p.parent.name.startswith("models--")),
         None,
     )
-    if snapshots is None or model.suffix != ".pte":
+    if snapshots is None or model.suffix not in MODEL_SUFFIXES:
         raise ValueError("Model is not in a Hugging Face model cache; no files were removed.")
     if not snapshots.parent.exists():
         return
@@ -284,15 +289,15 @@ def _select_model(files: dict[str, int | None], directory: str) -> str:
     models = sorted(
         name
         for name in files
-        if name.endswith(".pte") and str(PurePosixPath(name).parent) == directory
+        if is_model(name) and str(PurePosixPath(name).parent) == directory
     )
     if not models:
-        raise ValueError(f"No .pte files found in export directory {directory!r}.")
+        raise ValueError(f"No .pte or .ptn files found in export directory {directory!r}.")
     if len(models) != 1:
         raise ValueError(
-            f"Export directory {directory!r} contains multiple .pte files. "
-            "Each variant must contain exactly one .pte file. "
-            "For a local copy, use serve --model with the explicit .pte path."
+            f"Export directory {directory!r} contains multiple .pte or .ptn files. "
+            "Each variant must contain exactly one model file. "
+            "For a local copy, use serve --model with the explicit model path."
         )
     return models[0]
 
@@ -322,6 +327,22 @@ def pull(version: str, variant: str | None = None, force: bool = False) -> Path:
         model = Path(hf_hub_download(repo_id, filename, revision=info.sha, force_download=force))
         for companion in required[1:]:
             hf_hub_download(repo_id, companion, revision=info.sha, force_download=force)
+    except RevisionNotFoundError as error:
+        raise ValueError(
+            f"{version} export {source.directory!r} is not available: "
+            f"{repo_id} has no revision {source.revision}. Check the model catalog entry.\n{error}"
+        ) from error
+    except GatedRepoError as error:
+        raise ValueError(
+            f"Could not download {version}: {error}\n{repo_id} is gated: request access on its "
+            "Hugging Face page, then log in with `hf auth login`."
+        ) from error
+    except RepositoryNotFoundError as error:
+        # The Hub answers this way for a missing repository and for a private one you cannot read.
+        raise ValueError(
+            f"Could not download {version}: {error}\nIf {repo_id} is private or gated, "
+            "log in with `hf auth login` to an account that can read it."
+        ) from error
     except (httpx.HTTPError, HubHTTPError) as error:
         raise ValueError(f"Could not download {version}: {error}") from error
     except ValueError as error:

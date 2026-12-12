@@ -18,6 +18,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def install_environment(environment: Path, root: Path) -> dict[str, str]:
+    """The installed wheel's environment: no source tree, Xcode or local catalog leaks in."""
+    env = os.environ.copy()
+    for name in ("PYTHONPATH", "PYTHONHOME", "MUSE_INFERENCE_CATALOG"):
+        env.pop(name, None)
+    env.update(PATH=str(environment / "bin"), DEVELOPER_DIR=str(root / "no-xcode"))
+    return env
+
+
 def check_wheel(wheel: Path) -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())
     minimum = project["tool"]["muse-inference"]["macos-deployment-target"]
@@ -125,10 +134,7 @@ def test_install(wheel: Path) -> None:
         environment = root / "venv"
         venv.EnvBuilder(with_pip=True).create(environment)
         python = environment / "bin/python"
-        env = os.environ.copy()
-        for name in ("PYTHONPATH", "PYTHONHOME"):
-            env.pop(name, None)
-        env.update(PATH=str(environment / "bin"), DEVELOPER_DIR=str(root / "no-xcode"))
+        env = install_environment(environment, root)
         subprocess.run(
             [
                 str(python),

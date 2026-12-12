@@ -10,6 +10,7 @@ from pathlib import Path
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import glimmer
+from .catalog import is_model
 from .config import Settings
 from .glimmer import server_options as server_options
 from .glimmer import supports_images as supports_images
@@ -62,14 +63,11 @@ class QueuedRequests:
             await self.app(scope, receive, send)
 
 
-MODEL_SUFFIXES = (".pte", ".ptn")
-
-
 def resolve_model(path: Path) -> Path:
     path = path.expanduser()
     if path.is_dir():
         models = sorted(
-            file for file in path.iterdir() if file.is_file() and file.suffix in MODEL_SUFFIXES
+            file for file in path.iterdir() if file.is_file() and is_model(file.name)
         )
         if not models:
             raise ValueError(f"No .pte or .ptn file found directly in {path}.")
@@ -79,7 +77,7 @@ def resolve_model(path: Path) -> Path:
                 + "\n".join(f"  {file}" for file in models)
             )
         return models[0]
-    if not path.is_file() or path.suffix not in MODEL_SUFFIXES:
+    if not path.is_file() or not is_model(path.name):
         raise ValueError(
             f"Expected an existing .pte or .ptn file or export directory: {path}.\n"
             "Run muse-inference pull --list to choose a model to download, "

@@ -235,3 +235,12 @@ def test_source_build_requires_supported_host_and_sdk(monkeypatch, host, sdk, er
             check("26.2")
     else:
         check("26.2")
+
+
+def test_install_check_ignores_a_local_catalog(tmp_path, monkeypatch):
+    check = runpy.run_path(str(Path(__file__).resolve().parents[1] / "packaging/check_wheel.py"))
+    monkeypatch.setenv("MUSE_INFERENCE_CATALOG", str(tmp_path / "models.yaml"))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    env = check["install_environment"](tmp_path / "venv", tmp_path)
+    assert "MUSE_INFERENCE_CATALOG" not in env and "PYTHONPATH" not in env
+    assert env["PATH"] == str(tmp_path / "venv/bin")

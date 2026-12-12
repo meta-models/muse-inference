@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
 from .config import ReasoningEffort
 from .resources import resource_path
+
+# A .pte runs on its exported backend; a .ptn runs on any device of the native ggml engine.
+MODEL_SUFFIXES = (".pte", ".ptn")
+
+
+def is_model(name: str) -> bool:
+    return PurePosixPath(name).suffix in MODEL_SUFFIXES
 
 
 class ServingProfile(BaseModel):
@@ -32,10 +40,10 @@ class ModelExport(ServingProfile):
     def export_filenames(cls, value: list[str] | None) -> list[str] | None:
         if value is not None and (
             len(value) != len(set(value))
-            or sum(name.endswith(".pte") for name in value) != 1
+            or sum(is_model(name) for name in value) != 1
             or any(name != PurePosixPath(name).name or name in {"", ".", ".."} for name in value)
         ):
-            raise ValueError("export files must be unique filenames including exactly one .pte")
+            raise ValueError("export files must be unique filenames including exactly one .pte or .ptn")
         return value
 
 
@@ -115,9 +123,20 @@ class ModelCatalog:
         return canonical
 
 
+def catalog_path() -> Path:
+    # A local catalog replaces the bundled one, e.g. to try .ptn variants before a release lists them.
+    override = os.environ.get("MUSE_INFERENCE_CATALOG")
+    if not override:
+        return resource_path("models.yaml")
+    path = Path(override).expanduser()
+    if not path.is_file():
+        raise ValueError(f"MUSE_INFERENCE_CATALOG names a missing file: {path}")
+    return path
+
+
 def load_catalog() -> ModelCatalog:
     try:
-        contents = yaml.safe_load(resource_path("models.yaml").read_text())
+        contents = yaml.safe_load(catalog_path().read_text())
     except yaml.YAMLError as error:
         raise ValueError(f"Invalid model catalog: {error}") from error
     entries = TypeAdapter(dict[str, ModelVersion | str]).validate_python(contents)

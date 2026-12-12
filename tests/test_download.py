@@ -7,7 +7,13 @@ from unittest.mock import Mock, call
 
 import httpx
 import pytest
-from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
+from huggingface_hub.errors import (
+    GatedRepoError,
+    HfHubHTTPError,
+    LocalEntryNotFoundError,
+    RepositoryNotFoundError,
+    RevisionNotFoundError,
+)
 from muse_inference import catalog as model_catalog
 from muse_inference import download, runtime
 from muse_inference.cli import main
@@ -389,11 +395,12 @@ def test_pull_forces_selected_export_only_when_requested(hub, catalog, force, en
 @pytest.mark.parametrize(
     ("names", "variant", "message"),
     [
-        (["README.md"], None, "No .pte files"),
-        (["a/model.pte", "b/model.pte"], None, "No .pte files"),
-        (["model.pte"], "text-image", "No .pte files"),
-        (["a.pte", "b.pte"], None, "multiple .pte files"),
-        (["vision/first.pte", "vision/second.pte"], "text-image", "multiple .pte files"),
+        (["README.md"], None, "No .pte or .ptn files"),
+        (["a/model.pte", "b/model.pte"], None, "No .pte or .ptn files"),
+        (["model.pte"], "text-image", "No .pte or .ptn files"),
+        (["a.pte", "b.pte"], None, "multiple .pte or .ptn files"),
+        (["a.pte", "a.ptn"], None, "multiple .pte or .ptn files"),
+        (["vision/first.pte", "vision/second.pte"], "text-image", "multiple .pte or .ptn files"),
     ],
 )
 def test_invalid_selection_does_not_download_or_change_default(
@@ -1125,3 +1132,82 @@ def test_remove_selected_export_uses_its_declared_companions(local_models):
     assert main(["pull", "--remove"]) == 0
     assert not extra.exists() and not cache.positions.exists() and not cache.vision.exists()
     assert cache.solo.exists()
+
+
+@pytest.fixture
+def ptn_catalog(tmp_path, monkeypatch):
+    path = tmp_path / "ptn-models.yaml"
+    path.write_text("""
+local:
+  backends:
+    cuda:
+      platform: linux-x86_64
+      default_variant: glimmer-cuda
+      variants:
+        glimmer-cuda: {repo_id: owner/pte, revision: abc123, directory: glimmer-cuda}
+        glimmer-native: {repo_id: owner/ptn, revision: abc123, directory: glimmer-native, files: [glimmer-native.ptn]}
+    metal:
+      platform: darwin-arm64
+      default_variant: glimmer-native
+      variants:
+        glimmer-native: {repo_id: owner/ptn, revision: abc123, directory: glimmer-native, files: [glimmer-native.ptn]}
+""")
+    monkeypatch.setenv("MUSE_INFERENCE_CATALOG", str(path))
+    return path
+
+
+@pytest.mark.parametrize("linux", [False, True])
+def test_pull_then_serve_ptn_export_from_catalog_override(hub, ptn_catalog, monkeypatch, capsys, linux):
+    if linux:
+        monkeypatch.setattr(download.platform, "system", lambda: "Linux")
+        monkeypatch.setattr(download.platform, "machine", lambda: "x86_64")
+    filename = "glimmer-native/glimmer-native.ptn"
+    files(hub, filename, "glimmer-cuda/glimmer-cuda.pte", "README.md")
+    assert main(["pull", "local", "--variant", "glimmer-native"]) == 0
+    assert "Selected artifact: glimmer-native.ptn" in capsys.readouterr().out
+    hub.api.model_info.assert_called_once_with("owner/ptn", revision="abc123", files_metadata=True)
+    hub.fetch.assert_called_once_with("owner/ptn", filename, revision=hub.info.sha, force_download=False)
+    model = hub.snapshot / filename
+    assert download.default_model().path == model
+    serve = Mock()
+    monkeypatch.setattr(runtime, "serve", serve)
+    assert main(["serve"]) == 0
+    assert serve.call_args.args[0] == model
+
+
+def test_missing_catalog_override_is_reported(hub, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("MUSE_INFERENCE_CATALOG", str(tmp_path / "missing.yaml"))
+    assert main(["pull", "local"]) == 1
+    assert "MUSE_INFERENCE_CATALOG names a missing file" in capsys.readouterr().err
+    hub.api.model_info.assert_not_called()
+
+
+@pytest.mark.parametrize(("failure", "status", "expected", "absent"), [
+    (RevisionNotFoundError, 404, "export 'glimmer-native' is not available: owner/ptn has no revision abc123", "hf auth login"),
+    (RepositoryNotFoundError, 401, "If owner/ptn is private or gated, log in with `hf auth login`", "has no revision"),
+    (GatedRepoError, 403, "owner/ptn is gated: request access on its Hugging Face page", "has no revision"),
+])
+def test_hub_lookup_failures_keep_the_hub_reason(hub, ptn_catalog, capsys, failure, status, expected, absent):
+    hub.state.parent.mkdir()
+    hub.state.write_text("/previous/model.pte\n")
+    hub.api.model_info.side_effect = failure(
+        f"{status} Client Error: make sure you are authenticated",
+        response=httpx.Response(status, request=httpx.Request("GET", "https://example.com/api/models/owner/ptn")),
+    )
+    assert main(["pull", "local", "--variant", "glimmer-native"]) == 1
+    error = capsys.readouterr().err
+    assert expected in error
+    assert f"{status} Client Error: make sure you are authenticated" in error
+    assert absent not in error
+    hub.fetch.assert_not_called()
+    assert hub.state.read_text() == "/previous/model.pte\n"
+
+
+def test_remove_deletes_a_ptn_export(cached_export, capsys):
+    model, blob = cached_export.add("native/model.ptn", "model")
+    other, _ = cached_export.add("cuda/model.pte", "other")
+    cached_export.state.write_text(download.PulledModel(path=model).model_dump_json())
+    assert main(["pull", "--remove"]) == 0
+    assert "Removed artifact: model.ptn" in capsys.readouterr().out
+    assert not model.exists() and not model.is_symlink() and not blob.exists()
+    assert other.read_bytes() == b"other"
