@@ -92,8 +92,9 @@ def rocm_provenance(payload: Path) -> dict:
         raise ValueError(f"ROCm payload misses licenses/ for: {', '.join(unlicensed)}")
     metadata = {key: recorded[key] for key in ("repository", "revision")}
     metadata.update(backend="rocm", rocm_version=recorded["rocm_version"], gpu_targets=recorded["gpu_targets"], ggml_backend_dl=True)
-    if "distribution" in recorded:
-        metadata["distribution"] = str(recorded["distribution"])
+    for key in ("distribution", "local_changes"):
+        if key in recorded:
+            metadata[key] = str(recorded[key])
     return metadata
 
 

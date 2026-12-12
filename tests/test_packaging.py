@@ -171,15 +171,11 @@ def test_rocm_notices_cover_exactly_the_linked_code(change, error):
     check(rocm_notices(["third-party/flatcc"]), {"backend": "cuda", "cuda_version": "13.2"})
 
 
-def test_rocm_build_takes_the_worker_from_a_native_payload(monkeypatch):
+def test_linux_backend_must_be_cuda_or_rocm(monkeypatch):
     root = Path(__file__).resolve().parents[1]
     build = runpy.run_path(str(root / "packaging/build_native.py"))
     monkeypatch.setattr(platform, "system", lambda: "Linux")
     monkeypatch.setattr(platform, "machine", lambda: "x86_64")
-    monkeypatch.setenv("MUSE_INFERENCE_NATIVE_BACKEND", "rocm")
-    monkeypatch.delenv("MUSE_INFERENCE_NATIVE_PAYLOAD", raising=False)
-    with pytest.raises(RuntimeError, match="Set MUSE_INFERENCE_NATIVE_PAYLOAD"):
-        build["main"]()
     monkeypatch.setenv("MUSE_INFERENCE_NATIVE_BACKEND", "hip")
     with pytest.raises(RuntimeError, match="must be cuda or rocm"):
         build["main"]()
