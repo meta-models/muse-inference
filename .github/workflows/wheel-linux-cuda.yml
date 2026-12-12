@@ -1,5 +1,7 @@
 name: Build Linux CUDA wheel
 on:
+  # TODO: remove this trigger before merging; it runs this workflow on the draft PR stack.
+  pull_request:
   workflow_dispatch:
     inputs:
       cuda-hardware-label:
@@ -23,4 +25,5 @@ jobs:
     with:
       coordinated: false
       hardware-label: ${{ inputs.cuda-hardware-label || vars.MUSE_INFERENCE_CUDA_HARDWARE_LABEL }}
-      model-path: ${{ inputs.model-path }}
+      # TODO: drop the variable fallback with the pull_request trigger (no inputs on pull requests).
+      model-path: ${{ inputs.model-path || vars.MUSE_INFERENCE_CUDA_MODEL_PATH }}

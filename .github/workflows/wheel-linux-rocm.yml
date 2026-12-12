@@ -1,5 +1,7 @@
 name: Build Linux ROCm wheel
 on:
+  # TODO: remove this trigger before merging; it runs this workflow on the draft PR stack.
+  pull_request:
   workflow_dispatch:
     inputs:
       rocm-hardware-label:
@@ -23,5 +25,6 @@ jobs:
     with:
       coordinated: false
       hardware-label: ${{ inputs.rocm-hardware-label || vars.MUSE_INFERENCE_ROCM_HARDWARE_LABEL }}
-      model-path: ${{ inputs.model-path }}
+      # TODO: drop the variable fallback with the pull_request trigger (no inputs on pull requests).
+      model-path: ${{ inputs.model-path || vars.MUSE_INFERENCE_ROCM_MODEL_PATH }}
       gpu: ${{ vars.MUSE_INFERENCE_ROCM_GPU }}
