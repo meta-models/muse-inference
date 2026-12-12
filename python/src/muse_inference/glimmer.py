@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import sys
+import sysconfig
 from pathlib import Path
 
 from ._pte import has_vision_encoder
@@ -186,11 +187,43 @@ def server_options(model: Path, settings: Settings) -> list[str]:
     return options
 
 
+ROCM_RUNTIME = "libamdhip64.so.7"
+DEFAULT_ROCM = Path("/opt/rocm")
+
+
+def _site_packages() -> list[Path]:
+    return [Path(path) for path in dict.fromkeys(sysconfig.get_path(name) for name in ("platlib", "purelib"))]
+
+
+def rocm_library_dirs() -> list[Path]:
+    """The ROCm runtime for the native worker: AMD's runtime wheels here, else a system ROCm."""
+    for site in _site_packages():
+        core = site / "_rocm_sdk_core" / "lib"
+        if (core / ROCM_RUNTIME).is_file():
+            libraries = site / "_rocm_sdk_libraries" / "lib"
+            return [core, libraries] if libraries.is_dir() else [core]
+    roots = [Path(root) for root in (os.environ.get("ROCM_PATH"),) if root] + [DEFAULT_ROCM]
+    return next(([root / "lib"] for root in roots if (root / "lib" / ROCM_RUNTIME).is_file()), [])
+
+
+def use_rocm_runtime() -> None:
+    """Let the native worker load a ROCm runtime that is not on the loader path."""
+    paths = [entry for entry in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep) if entry]
+    present = {Path(entry).resolve() for entry in paths}
+    missing = [str(library) for library in rocm_library_dirs() if library.resolve() not in present]
+    if not missing:
+        return
+    os.environ["LD_LIBRARY_PATH"] = os.pathsep.join([*missing, *paths])
+    print(f"ROCm runtime: {', '.join(missing)}", file=sys.stderr)
+
+
 def build_app(model: Path, settings: Settings, *, api_dialect: str, evict_idle_sessions: bool):
     from ._vendor.glimmer import serve_batching as serving
 
     if model.suffix == ".ptn" and not native_serving_supported():
         raise ValueError("This installation cannot serve .ptn models: its worker lacks ExecuTorch's native backend.")
+    if model.suffix == ".ptn" and platform.system() == "Linux":
+        use_rocm_runtime()
     options = [*server_options(model, settings), "--api-dialect", api_dialect]
     if evict_idle_sessions:
         options.append("--evict-idle-sessions")

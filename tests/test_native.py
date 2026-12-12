@@ -351,3 +351,84 @@ def test_an_explicit_draft_must_be_a_ptn(ptn_with_draft, tmp_path, monkeypatch):
     draft.write_bytes(b"draft")
     with pytest.raises(ValueError, match="A DFlash draft is a .ptn package"):
         glimmer.server_options(ptn_with_draft, load_settings({"dflash": True, "dflash_draft": str(draft)}))
+
+
+@pytest.fixture
+def rocm(tmp_path, monkeypatch):
+    def library(root, name=glimmer.ROCM_RUNTIME):
+        path = tmp_path / root
+        path.mkdir(parents=True, exist_ok=True)
+        if name:
+            (path / name).write_bytes(b"elf")
+        return path
+
+    monkeypatch.delenv("ROCM_PATH", raising=False)
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/existing/lib")
+    monkeypatch.setattr(glimmer, "_site_packages", lambda: [tmp_path / "site"])
+    monkeypatch.setattr(glimmer, "DEFAULT_ROCM", tmp_path / "opt-rocm")
+    return library
+
+
+def test_runtime_wheels_in_this_environment_go_first(rocm, monkeypatch, capsys):
+    core = rocm("site/_rocm_sdk_core/lib")
+    libraries = rocm("site/_rocm_sdk_libraries/lib", name=None)
+    monkeypatch.setenv("ROCM_PATH", str(rocm("system/lib").parent))
+    glimmer.use_rocm_runtime()
+    assert glimmer.os.environ["LD_LIBRARY_PATH"] == f"{core}:{libraries}:/existing/lib"
+    assert capsys.readouterr().err == f"ROCm runtime: {core}, {libraries}\n"
+
+
+@pytest.mark.parametrize("variable", [True, False])
+def test_system_rocm_is_used_without_the_runtime_wheels(rocm, monkeypatch, variable):
+    if variable:
+        system = rocm("system/lib")
+        monkeypatch.setenv("ROCM_PATH", str(system.parent))
+        monkeypatch.setattr(glimmer, "DEFAULT_ROCM", system.parent.parent / "absent")
+    else:
+        system = rocm("opt-rocm/lib")
+        monkeypatch.setenv("ROCM_PATH", str(rocm("without-runtime/lib", name=None).parent))
+    glimmer.use_rocm_runtime()
+    assert glimmer.os.environ["LD_LIBRARY_PATH"] == f"{system}:/existing/lib"
+
+
+def test_an_older_rocm_is_left_alone(rocm, capsys):
+    rocm("opt-rocm/lib", name="libamdhip64.so.6")
+    glimmer.use_rocm_runtime()
+    assert glimmer.os.environ["LD_LIBRARY_PATH"] == "/existing/lib"
+    assert capsys.readouterr().err == ""
+
+
+def test_runtime_already_on_the_loader_path_is_not_added_twice(rocm, monkeypatch, capsys):
+    core = rocm("site/_rocm_sdk_core/lib")
+    libraries = rocm("site/_rocm_sdk_libraries/lib", name=None)
+    monkeypatch.setenv("LD_LIBRARY_PATH", f"/existing/lib:{libraries}:{core}")
+    glimmer.use_rocm_runtime()
+    assert glimmer.os.environ["LD_LIBRARY_PATH"] == f"/existing/lib:{libraries}:{core}"
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(("name", "system", "called"), [("glimmer.ptn", "Linux", True), ("model.pte", "Linux", False), ("glimmer.ptn", "Darwin", False)])
+def test_only_linux_ptn_serving_looks_for_rocm(tmp_path, monkeypatch, name, system, called):
+    import sys
+    import types
+
+    class Stop(Exception):
+        pass
+
+    def parse(argv):
+        raise Stop
+
+    vendor, muse = types.ModuleType("muse_inference._vendor"), types.ModuleType("muse_inference._vendor.glimmer")
+    launcher = types.ModuleType("muse_inference._vendor.glimmer.serve_batching")
+    launcher._parse_args = parse
+    vendor.glimmer, muse.serve_batching = muse, launcher
+    for module in (vendor, muse, launcher):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(glimmer.platform, "system", lambda: system)
+    monkeypatch.setattr(glimmer, "server_options", lambda model, settings: [])
+    monkeypatch.setattr(glimmer, "native_serving_supported", lambda: True)
+    runtime_lookup = Mock()
+    monkeypatch.setattr(glimmer, "use_rocm_runtime", runtime_lookup)
+    with pytest.raises(Stop):
+        glimmer.build_app(tmp_path / name, load_settings({}), api_dialect="openai", evict_idle_sessions=False)
+    assert runtime_lookup.called is called
