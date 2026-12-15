@@ -29,7 +29,7 @@ on:
         type: string
         required: false
       rocm-model-path:
-        description: Absolute local ROCm .ptn or export directory (or configure MUSE_INFERENCE_ROCM_MODEL_PATH)
+        description: Absolute local ROCm .ptn or export directory (or configure MUSE_INFERENCE_ROCM_MODEL_PATH; empty pulls the catalog's default .ptn)
         type: string
         required: false
   push:
@@ -97,8 +97,8 @@ jobs:
           CUDA_MODEL: ${{ inputs.cuda-model-path || vars.MUSE_INFERENCE_CUDA_MODEL_PATH }}
           ROCM_MODEL: ${{ inputs.rocm-model-path || vars.MUSE_INFERENCE_ROCM_MODEL_PATH }}
         run: |
-          if [[ "$METAL_MODEL" != /* || "$CUDA_MODEL" != /* || "$ROCM_MODEL" != /* ]]; then
-            echo '::error::Metal, CUDA and ROCm smoke models need absolute paths. Supply metal-model-path, cuda-model-path and rocm-model-path, or set MUSE_INFERENCE_METAL_MODEL_PATH, MUSE_INFERENCE_CUDA_MODEL_PATH and MUSE_INFERENCE_ROCM_MODEL_PATH.'
+          if [[ "$METAL_MODEL" != /* || "$CUDA_MODEL" != /* ]] || [[ -n "$ROCM_MODEL" && "$ROCM_MODEL" != /* ]]; then
+            echo '::error::Metal and CUDA smoke models need absolute paths, and a ROCm smoke model path must be absolute when set (without one the ROCm smoke pulls the catalog default). Supply metal-model-path and cuda-model-path, or set MUSE_INFERENCE_METAL_MODEL_PATH and MUSE_INFERENCE_CUDA_MODEL_PATH.'
             exit 1
           fi
       - id: plan

@@ -10,8 +10,9 @@ on:
         type: string
         required: false
       model-path:
+        description: Absolute .ptn or export directory on the runner; when empty, the smoke pulls the catalog's default .ptn
         type: string
-        required: true
+        default: ''
       gpu:
         description: Optional GPU architecture the test runner must have, e.g. gfx942 (detected when empty)
         type: string
@@ -52,6 +53,7 @@ jobs:
           activate-environment: true
           enable-cache: false
       - name: Check local ROCm smoke model
+        if: inputs.model-path != ''
         env:
           MUSE_INFERENCE_MODEL_PATH: ${{ inputs.model-path }}
         run: python packaging/smoke_wheel.py --check-model-only --model "$MUSE_INFERENCE_MODEL_PATH"
@@ -167,26 +169,43 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
         run: python -m pytest tests -q --junitxml=reports/pytest.xml
+      - name: Pull the catalog's default .ptn for the smoke test
+        if: matrix.python == '3.13' && inputs.model-path == ''
+        # The Hub cache persists on the runner, so a run downloads again only when the catalog's pin changes;
+        # pull checks every file's SHA-256 against the catalog. The selection stays in this run's temporary directory.
+        env:
+          HF_HOME: ${{ vars.MUSE_INFERENCE_ROCM_HF_HOME || format('{0}/huggingface', runner.tool_cache) }}
+          XDG_DATA_HOME: ${{ runner.temp }}/muse-inference-data
+        run: |
+          muse-inference pull glimmer
+          path=$(python -I -c 'from muse_inference.download import default_model; print(default_model().path)')
+          echo "MUSE_INFERENCE_PULLED_MODEL_PATH=$path" >> "$GITHUB_ENV"
       - name: Smoke test the installed wheel with a live model
         if: matrix.python == '3.13'
         # gpu: a HIP backend that does not load fails the smoke instead of serving on the CPU.
-        # The tokenizer profile and token budget scale are passed only when their repository variables are set.
+        # A local model-path may need a tokenizer profile and token budget scale, passed only when their repository
+        # variables are set; the pulled catalog model uses its own serving profile.
         run: >-
           python packaging/smoke_wheel.py --model "$MUSE_INFERENCE_MODEL_PATH" --native-device gpu
           ${MUSE_INFERENCE_SMOKE_TOKENIZER:+--tokenizer "$MUSE_INFERENCE_SMOKE_TOKENIZER"}
           ${MUSE_INFERENCE_SMOKE_BUDGET_SCALE:+--token-budget-scale "$MUSE_INFERENCE_SMOKE_BUDGET_SCALE"}
         env:
-          MUSE_INFERENCE_MODEL_PATH: ${{ inputs.model-path }}
-          MUSE_INFERENCE_SMOKE_TOKENIZER: ${{ vars.MUSE_INFERENCE_ROCM_TOKENIZER }}
-          MUSE_INFERENCE_SMOKE_BUDGET_SCALE: ${{ vars.MUSE_INFERENCE_ROCM_SMOKE_BUDGET_SCALE }}
+          MUSE_INFERENCE_MODEL_PATH: ${{ inputs.model-path || env.MUSE_INFERENCE_PULLED_MODEL_PATH }}
+          MUSE_INFERENCE_SMOKE_TOKENIZER: ${{ inputs.model-path && vars.MUSE_INFERENCE_ROCM_TOKENIZER || '' }}
+          MUSE_INFERENCE_SMOKE_BUDGET_SCALE: ${{ inputs.model-path && vars.MUSE_INFERENCE_ROCM_SMOKE_BUDGET_SCALE || '' }}
       - name: Smoke test the installed wheel with a second live model
         if: matrix.python == '3.13' && vars.MUSE_INFERENCE_ROCM_SECOND_MODEL_PATH != ''
-        # The package's default serving profile: its tokenizer and turn budgets.
+        # Its tokenizer profile and token budget scale are passed only when their repository variables are set;
+        # otherwise the package's default serving profile applies.
         run: >-
           python packaging/smoke_wheel.py --model "$MUSE_INFERENCE_SECOND_MODEL_PATH" --native-device gpu
           --output second-model-reports
+          ${MUSE_INFERENCE_SECOND_TOKENIZER:+--tokenizer "$MUSE_INFERENCE_SECOND_TOKENIZER"}
+          ${MUSE_INFERENCE_SECOND_BUDGET_SCALE:+--token-budget-scale "$MUSE_INFERENCE_SECOND_BUDGET_SCALE"}
         env:
           MUSE_INFERENCE_SECOND_MODEL_PATH: ${{ vars.MUSE_INFERENCE_ROCM_SECOND_MODEL_PATH }}
+          MUSE_INFERENCE_SECOND_TOKENIZER: ${{ vars.MUSE_INFERENCE_ROCM_SECOND_TOKENIZER }}
+          MUSE_INFERENCE_SECOND_BUDGET_SCALE: ${{ vars.MUSE_INFERENCE_ROCM_SECOND_SMOKE_BUDGET_SCALE }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

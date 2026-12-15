@@ -315,7 +315,12 @@ def test_workflow_requires_all_tests_before_publish():
         expected_input = "${{ inputs." + key + " || vars.MUSE_INFERENCE_" + backend.upper() + "_MODEL_PATH }}"
         assert jobs[job]["with"]["model-path"] == expected_input
         reusable = yaml.load((ROOT / jobs[job]["uses"]).read_text(), Loader=yaml.BaseLoader)
-        assert reusable["on"]["workflow_call"]["inputs"]["model-path"]["required"] == "true"
+        model_input = reusable["on"]["workflow_call"]["inputs"]["model-path"]
+        if backend == "rocm":
+            # Without a local model, the ROCm smoke pulls the catalog's default .ptn.
+            assert "required" not in model_input and model_input["default"] == ""
+        else:
+            assert model_input["required"] == "true"
         build_steps = reusable["jobs"]["build"]["steps"]
         check = next(s for s in build_steps if "--check-model-only" in s.get("run", ""))
         build = next(s for s in build_steps if "python -m build --wheel" in s.get("run", ""))
@@ -328,31 +333,47 @@ def test_workflow_requires_all_tests_before_publish():
             assert unset < next(i for i, line in enumerate(lines) if line.startswith("python -m build"))
         smoke = next(s for s in reusable["jobs"]["test"]["steps"] if "packaging/smoke_wheel.py" in s.get("run", ""))
         for step in (check, smoke):
-            assert step["env"]["MUSE_INFERENCE_MODEL_PATH"] == "${{ inputs.model-path }}"
             assert '--model "$MUSE_INFERENCE_MODEL_PATH"' in step["run"]
+        assert check["env"]["MUSE_INFERENCE_MODEL_PATH"] == "${{ inputs.model-path }}"
+        assert check.get("if") == ("inputs.model-path != ''" if backend == "rocm" else None)
+        served = "inputs.model-path || env.MUSE_INFERENCE_PULLED_MODEL_PATH" if backend == "rocm" else "inputs.model-path"
+        assert smoke["env"]["MUSE_INFERENCE_MODEL_PATH"] == "${{ " + served + " }}"
         # The ROCm smoke must fail when the HIP backend does not load, not pass on the CPU.
         assert ("--native-device gpu" in smoke["run"]) is (backend == "rocm")
         upload = next(s for s in reusable["jobs"]["test"]["steps"] if "upload-artifact" in s.get("uses", "") and "test-results" in s["with"]["name"])
         if backend == "rocm":
-            # A tokenizer profile only when the repository variable names one, via env, never inline.
-            assert smoke["env"]["MUSE_INFERENCE_SMOKE_TOKENIZER"] == "${{ vars.MUSE_INFERENCE_ROCM_TOKENIZER }}"
+            # A local model's tokenizer profile only when the repository variable names one, via env, never inline;
+            # the pulled catalog model keeps its own serving profile.
+            assert smoke["env"]["MUSE_INFERENCE_SMOKE_TOKENIZER"] == "${{ inputs.model-path && vars.MUSE_INFERENCE_ROCM_TOKENIZER || '' }}"
             assert '${MUSE_INFERENCE_SMOKE_TOKENIZER:+--tokenizer "$MUSE_INFERENCE_SMOKE_TOKENIZER"}' in smoke["run"]
-            assert smoke["env"]["MUSE_INFERENCE_SMOKE_BUDGET_SCALE"] == "${{ vars.MUSE_INFERENCE_ROCM_SMOKE_BUDGET_SCALE }}"
+            assert smoke["env"]["MUSE_INFERENCE_SMOKE_BUDGET_SCALE"] == "${{ inputs.model-path && vars.MUSE_INFERENCE_ROCM_SMOKE_BUDGET_SCALE || '' }}"
             assert '${MUSE_INFERENCE_SMOKE_BUDGET_SCALE:+--token-budget-scale "$MUSE_INFERENCE_SMOKE_BUDGET_SCALE"}' in smoke["run"]
             assert "${{" not in smoke["run"]
             assert upload["with"]["retention-days"] == "7"
-            # An optional second model, served with the default profile, has its own preflight, report and upload.
+            # An optional second model has its own preflight, serving profile variables, report and upload.
             second = "vars.MUSE_INFERENCE_ROCM_SECOND_MODEL_PATH != ''"
             preflight = next(s for s in build_steps if s.get("name") == "Check the second local ROCm smoke model")
             assert preflight["if"] == second and build_steps.index(preflight) < build_steps.index(build)
             assert preflight["env"]["MUSE_INFERENCE_SECOND_MODEL_PATH"] == "${{ vars.MUSE_INFERENCE_ROCM_SECOND_MODEL_PATH }}"
             assert '--check-model-only --model "$MUSE_INFERENCE_SECOND_MODEL_PATH"' in preflight["run"]
             test_steps = reusable["jobs"]["test"]["steps"]
+            # Without a local model: pull the catalog default into the runner's persistent Hub cache, then serve it.
+            pull = next(s for s in test_steps if s.get("name") == "Pull the catalog's default .ptn for the smoke test")
+            assert pull["if"] == "matrix.python == '3.13' && inputs.model-path == ''"
+            assert test_steps.index(pull) < test_steps.index(smoke)
+            assert pull["run"].splitlines()[0] == "muse-inference pull glimmer"
+            assert 'echo "MUSE_INFERENCE_PULLED_MODEL_PATH=$path" >> "$GITHUB_ENV"' in pull["run"]
+            assert pull["env"]["HF_HOME"] == "${{ vars.MUSE_INFERENCE_ROCM_HF_HOME || format('{0}/huggingface', runner.tool_cache) }}"
+            assert pull["env"]["XDG_DATA_HOME"] == "${{ runner.temp }}/muse-inference-data"
             extra = next(s for s in test_steps if s.get("name") == "Smoke test the installed wheel with a second live model")
             assert extra["if"] == f"matrix.python == '3.13' && {second}"
             assert extra["env"]["MUSE_INFERENCE_SECOND_MODEL_PATH"] == "${{ vars.MUSE_INFERENCE_ROCM_SECOND_MODEL_PATH }}"
             assert '--model "$MUSE_INFERENCE_SECOND_MODEL_PATH" --native-device gpu' in extra["run"]
-            assert "--output second-model-reports" in extra["run"] and "--tokenizer" not in extra["run"]
+            assert "--output second-model-reports" in extra["run"] and "${{" not in extra["run"]
+            assert extra["env"]["MUSE_INFERENCE_SECOND_TOKENIZER"] == "${{ vars.MUSE_INFERENCE_ROCM_SECOND_TOKENIZER }}"
+            assert '${MUSE_INFERENCE_SECOND_TOKENIZER:+--tokenizer "$MUSE_INFERENCE_SECOND_TOKENIZER"}' in extra["run"]
+            assert extra["env"]["MUSE_INFERENCE_SECOND_BUDGET_SCALE"] == "${{ vars.MUSE_INFERENCE_ROCM_SECOND_SMOKE_BUDGET_SCALE }}"
+            assert '${MUSE_INFERENCE_SECOND_BUDGET_SCALE:+--token-budget-scale "$MUSE_INFERENCE_SECOND_BUDGET_SCALE"}' in extra["run"]
             report = next(s for s in test_steps if "upload-artifact" in s.get("uses", "") and "second-model" in s["with"]["name"])
             assert report["with"]["path"] == "second-model-reports/" and report["with"]["retention-days"] == "7"
             assert report["if"] == f"always() && matrix.python == '3.13' && {second}"
@@ -367,9 +388,9 @@ def test_workflow_requires_all_tests_before_publish():
 @pytest.mark.parametrize(("metal", "cuda", "rocm", "allowed"), [
     ("/models/Metal copy", "/models/CUDA copy", "/models/ROCm copy", True), ("", "/models/cuda", "/rocm", False),
     ("/models/metal", "", "/rocm", False), ("relative/metal", "/cuda", "/rocm", False),
-    ("/metal", "relative/cuda", "/rocm", False), ("/metal", "/cuda", "", False), ("/metal", "/cuda", "relative/rocm", False),
+    ("/metal", "relative/cuda", "/rocm", False), ("/metal", "/cuda", "", True), ("/metal", "/cuda", "relative/rocm", False),
 ])
-def test_release_plan_needs_every_absolute_smoke_path(metal, cuda, rocm, allowed):
+def test_release_plan_needs_absolute_smoke_paths(metal, cuda, rocm, allowed):
     import yaml
 
     workflow = yaml.load((ROOT / ".github/workflows/wheel.yml").read_text(), Loader=yaml.BaseLoader)

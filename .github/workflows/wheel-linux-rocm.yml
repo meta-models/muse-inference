@@ -7,9 +7,9 @@ on:
         type: string
         required: false
       model-path:
-        description: Absolute ROCm .ptn path or export directory on the ROCm runner host
+        description: Absolute ROCm .ptn path or export directory on the ROCm runner host (empty pulls the catalog's default .ptn)
         type: string
-        required: true
+        required: false
 permissions:
   contents: read
   id-token: write

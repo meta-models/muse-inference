@@ -163,13 +163,20 @@ assembler predates AVX-VNNI (binutils older than 2.36), set the repository
 variable `MUSE_INFERENCE_HOST_COMPILER` to `rocm-clang`. It is repository-wide:
 every ROCm runner then builds the wheel's host code with ROCm's clang, the same
 compiler for every release wheel. Unset, the build uses the system compiler.
-Set `MUSE_INFERENCE_ROCM_MODEL_PATH` to a `.ptn`. When that model needs them, set
+Without `MUSE_INFERENCE_ROCM_MODEL_PATH`, the ROCm smoke pulls the catalog's
+default `.ptn` (each file's SHA-256 checked) into a Hub cache that persists on
+the runner, `MUSE_INFERENCE_ROCM_HF_HOME` or else the runner's tool cache, so it
+downloads again only when the catalog's pin changes. Set
+`MUSE_INFERENCE_ROCM_MODEL_PATH` to smoke-test a local `.ptn` instead. When that
+model needs them, set
 `MUSE_INFERENCE_ROCM_TOKENIZER` to its bundled tokenizer profile (e.g.
 `tokenizers/glimmer_1_5`) and `MUSE_INFERENCE_ROCM_SMOKE_BUDGET_SCALE` to a
 positive integer that multiplies the smoke's per-turn token budgets (e.g. `4`
 for a model that reasons longer). `MUSE_INFERENCE_ROCM_SECOND_MODEL_PATH`, when
-set, names a second `.ptn` that the test job also smoke-tests with the default
-tokenizer and budgets. The ROCm test reports are kept 7 days. The test job reads
+set, names a second `.ptn` that the test job also smoke-tests, with
+`MUSE_INFERENCE_ROCM_SECOND_TOKENIZER` and
+`MUSE_INFERENCE_ROCM_SECOND_SMOKE_BUDGET_SCALE` when that model needs them,
+else the default tokenizer and budgets. The ROCm test reports are kept 7 days. The test job reads
 the runner's GPU architecture from KFD topology, installs its AMD device package
 (the GPU kernels of rocBLAS and hipBLASLt) and checks that rocBLAS has kernels
 for it before testing;
@@ -180,8 +187,9 @@ Keep any required outbound proxy, with both `no_proxy` and `NO_PROXY`
 including `localhost,127.0.0.1,::1`. Labels route jobs; they do not install or
 validate the hardware or toolchain.
 
-The generic installed-wheel smoke on all three platforms requires an explicitly
-configured runner-local model; it never pulls a default. Supply an absolute
+The generic installed-wheel smoke on Mac and CUDA requires an explicitly
+configured runner-local model; it never pulls a default. On ROCm it pulls the
+catalog's default `.ptn` unless a local model is configured. Supply an absolute
 model path or an export directory containing exactly one model: a `.pte` on Mac
 and CUDA, a `.ptn` on ROCm. A CUDA export also requires a matching
 `aoti_cuda_blob.ptd` beside that PTE. The ROCm smoke serves on the GPU and fails
@@ -353,14 +361,16 @@ python packaging/release_runner.py RUN_ID
 ```
 
 On the ROCm runner, run `wheel-linux-rocm.yml` the same way with
-`-f model-path=/absolute/path/to/model.ptn`.
+`-f model-path=/absolute/path/to/model.ptn`, or without it to smoke-test the
+catalog's default `.ptn`.
 
-For a tagged release, configure **all three** repository Actions variables:
-`MUSE_INFERENCE_METAL_MODEL_PATH` (path on the Mac),
-`MUSE_INFERENCE_CUDA_MODEL_PATH` (path on the CUDA runner) and
-`MUSE_INFERENCE_ROCM_MODEL_PATH` (a `.ptn` on the ROCm runner). A branch
-rehearsal can supply any path via its dispatch input instead. An absolute path is
-mandatory for each platform; the runner checks the export before compiling.
+For a tagged release, configure the repository Actions variables
+`MUSE_INFERENCE_METAL_MODEL_PATH` (path on the Mac) and
+`MUSE_INFERENCE_CUDA_MODEL_PATH` (path on the CUDA runner).
+`MUSE_INFERENCE_ROCM_MODEL_PATH` (a `.ptn` on the ROCm runner) is optional:
+without it, the ROCm smoke tests the catalog's default `.ptn`. A branch
+rehearsal can supply any path via its dispatch input instead. Each path must be
+absolute; the runner checks a local export before compiling.
 PyPI-only promotion does not build or smoke-test, so it needs none of the paths.
 The separate CUDA image regression still tests the catalog's `pull` and `serve`
 semantics; it never supplies a missing path for the generic wheel smoke.
