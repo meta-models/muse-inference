@@ -171,6 +171,34 @@ when the HIP backend does not load. Keep
 snapshot filenames intact rather than passing a resolved Hub blob path.
 Use an export compatible with the backend's local-model serving defaults.
 
+## Hosted ROCm build
+
+`rocm-hosted-build.yml` builds the `+rocm10.0` wheel on a GitHub-hosted runner, inside
+the `manylinux_2_34` image, and uploads `/usr/bin/time -v` for the build, every
+`.ninja_log` and a short build summary, then the wheel itself. It runs only when
+dispatched; it is not part of a release and gates nothing. It installs ROCm from
+AMD's index and its build tools from PyPI, and its first step fails unless the
+runner is GitHub-hosted.
+
+It reads one secret from the `rocm-hosted-build` environment, which an admin
+creates once (Settings, Environments, New environment):
+- name: `rocm-hosted-build`;
+- deployment branches: selected branches, `main` only, so a run dispatched from
+  any other branch cannot read the secret;
+- environment secret `EXECUTORCH_FORK_DEPLOY_KEY`: the private half of a
+  read-only deploy key on the ExecuTorch fork, since this repository's
+  `GITHUB_TOKEN` cannot read the fork. Do not add it as a repository secret.
+
+```sh
+gh workflow run rocm-hosted-build.yml
+gh workflow run rocm-hosted-build.yml -f gpu-targets=gfx942
+```
+
+The first builds gfx942 and gfx950 with 2 compile jobs on `ubuntu-latest`; the
+second builds gfx942 alone. The runner input is a choice of GitHub-hosted
+labels, so the deploy key cannot reach a self-hosted machine; a larger runner
+joins the choice in the workflow once the organization creates one.
+
 ## Linux CUDA
 
 ### Platform and checkpoints

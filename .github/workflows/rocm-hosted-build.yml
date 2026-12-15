@@ -1,0 +1,93 @@
+# Measure the +rocm10.0 wheel build on a GitHub-hosted runner; see .github/RELEASING.md,
+# "Hosted ROCm build". Manual runs only: it has no pull request, push or schedule trigger.
+name: Measure the ROCm wheel build on a hosted runner
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        # A choice, not free text: the fork's deploy key must never reach a persistent machine.
+        description: GitHub-hosted runner to build on
+        type: choice
+        options:
+          - ubuntu-latest
+          - ubuntu-24.04
+        default: ubuntu-latest
+      gpu-targets:
+        description: Semicolon-separated GPU targets; empty builds every target in packaging/rocm.py
+        type: string
+        default: gfx942;gfx950
+      build-jobs:
+        description: Parallel compile jobs (2 fits a standard runner's 7 GB)
+        type: string
+        default: '2'
+permissions:
+  contents: read
+concurrency:
+  group: rocm-hosted-build-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  ROCM_VERSION: 10.0.0
+  # AMD's packages install from AMD's index only, never beside PyPI.
+  ROCM_INDEX: https://stable.repo.amd.com/rocm/whl-next/
+  # The wheel is repaired to manylinux_2_34; build inside the matching image, not on the newer host.
+  MANYLINUX_IMAGE: quay.io/pypa/manylinux_2_34_x86_64
+jobs:
+  build:
+    name: Build the ROCm wheel (${{ inputs.gpu-targets || 'all GPU targets' }})
+    runs-on: ${{ inputs.runner }}
+    # The fork's deploy key is a secret of this environment, whose deployment branches are limited
+    # to the default branch, so a run dispatched from any other branch cannot read it.
+    environment: rocm-hosted-build
+    timeout-minutes: 360
+    steps:
+      - name: Require a GitHub-hosted runner
+        # The disk cleanup, root container and deploy key are meant only for a fresh GitHub-hosted machine.
+        env:
+          RUNNER_KIND: ${{ runner.environment }}
+        run: |
+          if [ "$RUNNER_KIND" != github-hosted ]; then
+            echo "::error::This workflow runs only on GitHub-hosted runners, not on $RUNNER_KIND ones."
+            exit 1
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: submodule.recurse
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          submodules: false
+          persist-credentials: false
+      - name: Fetch the pinned ExecuTorch fork
+        env:
+          EXECUTORCH_FORK_DEPLOY_KEY: ${{ secrets.EXECUTORCH_FORK_DEPLOY_KEY }}
+        run: .github/scripts/fetch-executorch-fork.sh
+      - name: Free disk space on the host
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Build the wheel in a manylinux container
+        env:
+          MUSE_INFERENCE_GPU_TARGETS: ${{ inputs.gpu-targets }}
+          CMAKE_BUILD_PARALLEL_LEVEL: ${{ inputs.build-jobs }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          docker run --rm -v "$GITHUB_WORKSPACE:/io" -v "$RUNNER_TEMP/out:/out" -w /io \
+            -e ROCM_VERSION -e ROCM_INDEX -e MUSE_INFERENCE_GPU_TARGETS -e CMAKE_BUILD_PARALLEL_LEVEL \
+            "$MANYLINUX_IMAGE" .github/scripts/build-rocm-wheel-hosted.sh /out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: rocm-hosted-build-measurements
+          path: |
+            ${{ runner.temp }}/out/time-v.txt
+            ${{ runner.temp }}/out/ninja/
+            ${{ runner.temp }}/out/build-info.txt
+          if-no-files-found: warn
+          retention-days: 30
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: muse-inference-linux-x86_64-rocm-10_0-hosted
+          path: ${{ runner.temp }}/out/dist/*.whl
+          if-no-files-found: error
+          retention-days: 7
