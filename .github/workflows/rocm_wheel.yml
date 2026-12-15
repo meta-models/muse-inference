@@ -55,6 +55,11 @@ jobs:
         env:
           MUSE_INFERENCE_MODEL_PATH: ${{ inputs.model-path }}
         run: python packaging/smoke_wheel.py --check-model-only --model "$MUSE_INFERENCE_MODEL_PATH"
+      - name: Check the second local ROCm smoke model
+        if: vars.MUSE_INFERENCE_ROCM_SECOND_MODEL_PATH != ''
+        env:
+          MUSE_INFERENCE_SECOND_MODEL_PATH: ${{ vars.MUSE_INFERENCE_ROCM_SECOND_MODEL_PATH }}
+        run: python packaging/smoke_wheel.py --check-model-only --model "$MUSE_INFERENCE_SECOND_MODEL_PATH"
       - name: Install the ROCm 10.0 build toolchain
         # rocm-sdk-devel ships the toolchain as an archive. The rocm package's rocm-sdk tool expands it
         # and names its root, as ExecuTorch's ROCm CI does; the core package alone has no rocm-core header.
@@ -174,10 +179,25 @@ jobs:
           MUSE_INFERENCE_MODEL_PATH: ${{ inputs.model-path }}
           MUSE_INFERENCE_SMOKE_TOKENIZER: ${{ vars.MUSE_INFERENCE_ROCM_TOKENIZER }}
           MUSE_INFERENCE_SMOKE_BUDGET_SCALE: ${{ vars.MUSE_INFERENCE_ROCM_SMOKE_BUDGET_SCALE }}
+      - name: Smoke test the installed wheel with a second live model
+        if: matrix.python == '3.13' && vars.MUSE_INFERENCE_ROCM_SECOND_MODEL_PATH != ''
+        # The package's default serving profile: its tokenizer and turn budgets.
+        run: >-
+          python packaging/smoke_wheel.py --model "$MUSE_INFERENCE_SECOND_MODEL_PATH" --native-device gpu
+          --output second-model-reports
+        env:
+          MUSE_INFERENCE_SECOND_MODEL_PATH: ${{ vars.MUSE_INFERENCE_ROCM_SECOND_MODEL_PATH }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
           name: test-results-${{ env.RELEASE_PLATFORM }}-${{ matrix.python }}
           path: reports/
+          if-no-files-found: warn
+          retention-days: 7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && matrix.python == '3.13' && vars.MUSE_INFERENCE_ROCM_SECOND_MODEL_PATH != ''
+        with:
+          name: second-model-results-${{ env.RELEASE_PLATFORM }}
+          path: second-model-reports/
           if-no-files-found: warn
           retention-days: 7

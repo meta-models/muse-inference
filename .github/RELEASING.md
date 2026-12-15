@@ -150,9 +150,10 @@ Set `MUSE_INFERENCE_ROCM_MODEL_PATH` to a `.ptn`. When that model needs them, se
 `MUSE_INFERENCE_ROCM_TOKENIZER` to its bundled tokenizer profile (e.g.
 `tokenizers/glimmer_1_5`) and `MUSE_INFERENCE_ROCM_SMOKE_BUDGET_SCALE` to a
 positive integer that multiplies the smoke's per-turn token budgets (e.g. `4`
-for a model that reasons longer). The ROCm test reports are kept 7 days. The
-test job reads the
-runner's GPU architecture from KFD topology, installs its AMD device package
+for a model that reasons longer). `MUSE_INFERENCE_ROCM_SECOND_MODEL_PATH`, when
+set, names a second `.ptn` that the test job also smoke-tests with the default
+tokenizer and budgets. The ROCm test reports are kept 7 days. The test job reads
+the runner's GPU architecture from KFD topology, installs its AMD device package
 (the GPU kernels of rocBLAS and hipBLASLt) and checks that rocBLAS has kernels
 for it before testing;
 a runner must have one GPU architecture. `MUSE_INFERENCE_ROCM_GPU` is optional

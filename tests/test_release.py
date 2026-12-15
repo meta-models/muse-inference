@@ -341,6 +341,21 @@ def test_workflow_requires_all_tests_before_publish():
             assert '${MUSE_INFERENCE_SMOKE_BUDGET_SCALE:+--token-budget-scale "$MUSE_INFERENCE_SMOKE_BUDGET_SCALE"}' in smoke["run"]
             assert "${{" not in smoke["run"]
             assert upload["with"]["retention-days"] == "7"
+            # An optional second model, served with the default profile, has its own preflight, report and upload.
+            second = "vars.MUSE_INFERENCE_ROCM_SECOND_MODEL_PATH != ''"
+            preflight = next(s for s in build_steps if s.get("name") == "Check the second local ROCm smoke model")
+            assert preflight["if"] == second and build_steps.index(preflight) < build_steps.index(build)
+            assert preflight["env"]["MUSE_INFERENCE_SECOND_MODEL_PATH"] == "${{ vars.MUSE_INFERENCE_ROCM_SECOND_MODEL_PATH }}"
+            assert '--check-model-only --model "$MUSE_INFERENCE_SECOND_MODEL_PATH"' in preflight["run"]
+            test_steps = reusable["jobs"]["test"]["steps"]
+            extra = next(s for s in test_steps if s.get("name") == "Smoke test the installed wheel with a second live model")
+            assert extra["if"] == f"matrix.python == '3.13' && {second}"
+            assert extra["env"]["MUSE_INFERENCE_SECOND_MODEL_PATH"] == "${{ vars.MUSE_INFERENCE_ROCM_SECOND_MODEL_PATH }}"
+            assert '--model "$MUSE_INFERENCE_SECOND_MODEL_PATH" --native-device gpu' in extra["run"]
+            assert "--output second-model-reports" in extra["run"] and "--tokenizer" not in extra["run"]
+            report = next(s for s in test_steps if "upload-artifact" in s.get("uses", "") and "second-model" in s["with"]["name"])
+            assert report["with"]["path"] == "second-model-reports/" and report["with"]["retention-days"] == "7"
+            assert report["if"] == f"always() && matrix.python == '3.13' && {second}"
         else:
             assert "--tokenizer" not in smoke["run"] and "retention-days" not in upload["with"]
             assert "--token-budget-scale" not in smoke["run"]
