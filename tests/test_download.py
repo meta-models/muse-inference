@@ -1169,7 +1169,7 @@ def test_cuda_glimmer_recommends_pulls_and_serves_the_device_variant(hub, monkey
     assert download._model_source("glimmer", "cuda-int4-text").directory == "cuda-int4-text"
     assert source.files == ["model.pte", "aoti_cuda_blob.ptd"]
     assert set(source.sha256) == set(source.files)
-    assert source.revision == "714575d0b22c7d1b8a2afe35830c648fa6157bb5"
+    assert source.revision == "35b06e8412666ad27d6a640388c97e738ca0e702"
     names = [f"{variant}/{file}" for file in source.files]
     files(hub, *names, f"{variant}/provenance/provenance.json")
     hub.info.sha = source.revision
@@ -1374,7 +1374,7 @@ def test_cuda_sm_uses_driver_device_zero_and_tolerates_unavailable_cuda(monkeypa
 def test_metal_glimmer_pulls_and_serves_the_pinned_1_5_export(hub, monkeypatch):
     source = download._model_source("glimmer_1_5")
     assert source.repo_id == "meta-models/Muse-Glimmer-1.5-30B-ExecuTorch"
-    assert source.revision == "714575d0b22c7d1b8a2afe35830c648fa6157bb5"
+    assert source.revision == "35b06e8412666ad27d6a640388c97e738ca0e702"
     digest = "43fa4068d0709a7c430ebed4ed8ee642a3778fc69f6767c6a038d0581ac37a6c"
     assert source.sha256 == {"model.pte": digest}
     filename = "metal-int4-text/model.pte"
@@ -1962,7 +1962,7 @@ def test_rocm_glimmer_pulls_1_5_with_vision_and_dflash2(hub, rocm_glimmer, monke
     source = rocm_glimmer
     assert source == download._model_source("1.5") == download._model_source("glimmer_1_5", "native-int4")
     assert source.repo_id == "meta-models/Muse-Glimmer-1.5-30B-ExecuTorch"
-    assert source.revision == "f7cc86c2ace3bcaf08b4c7b831c4be14d5a9b972"
+    assert source.revision == "35b06e8412666ad27d6a640388c97e738ca0e702"
     assert source.directory == "native-int4"
     assert source.files == ["model.ptn", "dflash2.ptn", "vision/vision.ptn"]
     assert set(source.sha256) == set(source.files)

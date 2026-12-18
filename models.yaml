@@ -21,7 +21,7 @@ glimmer_1_5:
           # The merged program includes a compute_80 PTX fallback.
           min_sm: 80
           repo_id: &glimmer_1_5_repo meta-models/Muse-Glimmer-1.5-30B-ExecuTorch
-          revision: &glimmer_1_5_revision 714575d0b22c7d1b8a2afe35830c648fa6157bb5
+          revision: &glimmer_1_5_revision 35b06e8412666ad27d6a640388c97e738ca0e702
           directory: cuda-int4-text
           files: [model.pte, aoti_cuda_blob.ptd]
           sha256:
@@ -52,7 +52,7 @@ glimmer_1_5:
       variants:
         native-int4:
           repo_id: *glimmer_1_5_repo
-          revision: f7cc86c2ace3bcaf08b4c7b831c4be14d5a9b972
+          revision: 35b06e8412666ad27d6a640388c97e738ca0e702
           directory: native-int4
           files: [model.ptn, dflash2.ptn, vision/vision.ptn]
           sha256:
