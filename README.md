@@ -54,6 +54,12 @@ muse-inference pull glimmer_1_5
 muse-inference serve
 ```
 
+On Apple silicon, the default checkpoint is text-only. For images and video, select the Metal vision checkpoint instead, then start (or restart) the server:
+
+```sh
+muse-inference pull glimmer_1_5 --variant metal-int4-text-vision
+muse-inference serve
+```
 
 ## Other setup options
 
@@ -166,13 +172,13 @@ messages = [{"role": "user", "content": "Give a coffee shop on the moon a taglin
 print(g.chat(messages)["choices"][0]["message"]["content"])
 ```
 
-With a vision-capable model such as the ROCm default:
+With a vision-capable model such as `metal-int4-text-vision` on Mac or the ROCm default:
 
 ```python
 print(g.generate("What's in this photo?", image="photo.jpg"))
 ```
 
-With a video-capable Glimmer 1.5 MLX artifact, save this as `describe.py`:
+After pulling `metal-int4-text-vision`, save this as `describe.py` to ask about a video:
 
 ```python
 import sys
@@ -182,7 +188,7 @@ print(Client().generate("What happens in this clip?", video=sys.argv[1]))
 ```
 
 ```sh
-muse-inference serve --model /path/to/model.pte --no-dflash describe.py -- clip.mp4
+muse-inference serve describe.py -- clip.mp4
 ```
 
 ### 4. HTTP API

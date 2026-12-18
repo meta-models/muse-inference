@@ -1393,6 +1393,37 @@ def test_metal_glimmer_pulls_and_serves_the_pinned_1_5_export(hub, monkeypatch):
     assert settings.reasoning_efforts == ["low", "medium", "high", "xhigh"]
 
 
+def test_metal_1_5_vision_variant_pulls_sidecar_and_serves_offline(hub, monkeypatch, vision_pte):
+    variant = "metal-int4-text-vision"
+    source = download._model_source("1.5", variant)
+    assert source.repo_id == "meta-models/Muse-Glimmer-1.5-30B-ExecuTorch"
+    assert source.revision == "35b06e8412666ad27d6a640388c97e738ca0e702"
+    assert source.sha256 == {
+        "model.pte": "c44f6c107f40b1b1217e1589aecdfa5c02f4017ee93dc3c05e0737730e022dc4",
+        "pos_embed.bin": "271ebba764adc9076a3ff1afcf04c8d53aecc38ee7484efaa3f13425f8a7f828",
+    }
+    names = [f"{variant}/model.pte", f"{variant}/pos_embed.bin"]
+    files(hub, *names, f"{variant}/provenance/provenance.json", "metal-int4-text/model.pte")
+    hub.info.sha = source.revision
+    hub.payloads[names[0]] = vision_pte
+    monkeypatch.setattr(download, "_sha256", lambda path: source.sha256[path.name])
+
+    assert main(["pull", "glimmer_1_5", "--variant", variant]) == 0
+    assert hub.fetch.call_args_list == [
+        call(source.repo_id, name, revision=source.revision, force_download=False) for name in names
+    ]
+    hub.api.model_info.side_effect = AssertionError("serve must not contact the Hub")
+    hub.fetch.side_effect = AssertionError("serve must not re-download")
+    serve = Mock()
+    monkeypatch.setattr(runtime, "serve", serve)
+    assert main(["serve"]) == 0
+    model, settings = serve.call_args.args
+    assert model == hub.snapshot / names[0]
+    assert settings.model_id == "glimmer_1_5" and settings.dflash
+    options = runtime.server_options(model, settings)
+    assert options[options.index("--pos-embed-path") + 1] == str(hub.snapshot / names[1])
+
+
 def test_remove_selected_export_uses_its_declared_companions(local_models):
     cache = local_models
     extra, _ = cache.add("vision/extra.ptd", "extra")

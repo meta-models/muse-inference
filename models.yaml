@@ -76,6 +76,15 @@ glimmer_1_5:
           sha256:
             model.pte: 43fa4068d0709a7c430ebed4ed8ee642a3778fc69f6767c6a038d0581ac37a6c
           dflash: true
+        metal-int4-text-vision:
+          repo_id: *glimmer_1_5_repo
+          revision: 35b06e8412666ad27d6a640388c97e738ca0e702
+          directory: metal-int4-text-vision
+          files: [model.pte, pos_embed.bin]
+          sha256:
+            model.pte: c44f6c107f40b1b1217e1589aecdfa5c02f4017ee93dc3c05e0737730e022dc4
+            pos_embed.bin: 271ebba764adc9076a3ff1afcf04c8d53aecc38ee7484efaa3f13425f8a7f828
+          dflash: true
 
 # The Glimmer 1.0 API ID is retained for existing OpenAI-compatible clients.
 # Variant names match checkpoint folders.
