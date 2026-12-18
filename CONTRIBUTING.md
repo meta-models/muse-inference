@@ -2,7 +2,7 @@
 
 ## Develop and test
 
-The Python client, CLI and serving code live in `python/src/muse_inference/`; wheel build and validation tools live in `packaging/`. Native builds use the ExecuTorch revision pinned in `third-party/executorch`. Follow **Install from source** in the [README](README.md) for platform prerequisites and submodule setup.
+The Python client, CLI and serving code live in `python/src/muse_inference/`; wheel build and validation tools live in `packaging/`. Follow **Install from source** in the [README](README.md) for platform prerequisites and setup of the [ExecuTorch submodule](third-party/executorch).
 
 From the repository root, in an active virtual environment:
 

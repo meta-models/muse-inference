@@ -107,7 +107,7 @@ access to a person's home directory or credentials. Temporary workspaces are not
 a sandbox.
 
 All machines need Python 3.11+, Git and an authenticated [GitHub CLI](https://cli.github.com/).
-Registration requires repository administration access. Native builds fetch the pinned `pytorch/executorch` commit over public HTTPS; no separate ExecuTorch credential is required. Builds use the committed gitlink, not the current tip of upstream `main`.
+Registration requires repository administration access. Native builds use the [ExecuTorch commit pinned in this repository](../third-party/executorch), not the tip of upstream `main`.
 
 The Mac additionally
 needs macOS 26.2+, Xcode/Metal and a macOS 26.2+ SDK. The Linux runner needs the CUDA 13.2 toolkit, a compatible driver and GPU, and an x86-64-v3 CPU for Glimmer checkpoints. The wheel ABI and validation hardware are in **Linux CUDA** below.
@@ -360,12 +360,10 @@ artifact contract.
 
 ## Publish
 
-A version tag publishes only to GitHub Releases. While the repository is
-private, no deployment reviewer is required. Existing protection rules on the
-`github-release` environment are still honored. For a non-private repository,
-configure at least one **required reviewer** on `github-release` before tagging.
-PyPI promotion is a separate, optional manual action and always requires a
-reviewer on the `pypi` environment, even for a private repository.
+Before tagging a release, configure at least one **required reviewer** on the
+`github-release` environment. A version tag publishes only to GitHub Releases.
+PyPI promotion is a separate, optional manual action that requires a reviewer
+on the `pypi` environment.
 
 Point the checkout's `origin` at that repository. Start with all source and
 workflow changes committed on `main`. Set the same unused version in
