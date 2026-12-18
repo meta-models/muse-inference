@@ -101,3 +101,57 @@ def test_truncated_directory_after_vision_method_is_text_only(tmp_path, vision_p
     model.with_name("pos_embed.bin").touch()
     model.write_bytes(data)
     assert not runtime.supports_images(model)
+
+
+def test_cuda_program_keeps_snapshot_and_sidecars_on_worker_failure(tmp_path, monkeypatch):
+    # A tiny stand-in for a pinned export. Two ELF64 PT_GNU_STACK records surround
+    # an unrelated payload and a pre-existing non-executable stack descriptor.
+    from contextlib import ExitStack
+    from hashlib import sha256
+
+    from muse_inference import _pte
+
+    rwe = struct.pack("<II", 0x6474E551, 7)
+    rw = struct.pack("<II", 0x6474E551, 6)
+    original = rwe + b"data" + rw + rwe
+    expected = rw + b"data" + rw + rw
+    pins = {len(original): (sha256(original).hexdigest(), sha256(expected).hexdigest())}
+    monkeypatch.setattr(_pte, "_CUDA_PROGRAMS", pins)
+    blob = tmp_path / "blob"
+    blob.write_bytes(original)
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    model = snapshot / "renamed.pte"
+    model.symlink_to(blob)
+    for name in ("aoti_cuda_blob.ptd", "pos_embed.bin"):
+        (snapshot / name).write_bytes(name.encode())
+
+    prepared = model
+    with pytest.raises(RuntimeError, match="worker failed"), ExitStack() as stack:
+        prepared = _pte.cuda_program(model, stack)
+        assert prepared.read_bytes() == expected
+        assert blob.read_bytes() == original
+        for name in ("aoti_cuda_blob.ptd", "pos_embed.bin"):
+            assert prepared.with_name(name).samefile(snapshot / name)
+        raise RuntimeError("worker failed")
+    assert not prepared.parent.exists()
+    assert model.is_symlink() and model.read_bytes() == original
+
+
+def test_cuda_program_requires_both_digests(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from hashlib import sha256
+
+    from muse_inference import _pte
+
+    model = tmp_path / "model.pte"
+    payload = struct.pack("<II", 0x6474E551, 7)
+    model.write_bytes(payload)
+    pins = {len(payload): (sha256(b"other").hexdigest(), "unused")}
+    monkeypatch.setattr(_pte, "_CUDA_PROGRAMS", pins)
+    with ExitStack() as stack:
+        assert _pte.cuda_program(model, stack) == model
+        pins[len(payload)] = (sha256(payload).hexdigest(), "wrong")
+        with pytest.raises(ValueError, match="digest"):
+            _pte.cuda_program(model, stack)
+    assert model.read_bytes() == payload

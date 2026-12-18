@@ -1,11 +1,16 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Read method names, not model weights, from an ExecuTorch ET12 Program."""
+"""Inspect ExecuTorch programs and prepare pinned Glimmer CUDA exports."""
 
 from __future__ import annotations
 
+import hashlib
+import mmap
 import struct
+import tempfile
+from contextlib import ExitStack
+from pathlib import Path
 from typing import BinaryIO
 
 
@@ -95,3 +100,58 @@ class _Program:
 def has_vision_encoder(file: BinaryIO) -> bool:
     """Probe just the plan directory; the worker validates the executable itself."""
     return _Program(file).has_vision_encoder()
+
+
+# Published Glimmer 1.5 CUDA programs only. Size is a cheap filter before
+# hashing; each pair pins both the original and the non-exec-stack copy.
+# meta-models/Muse-Glimmer-1.5-30B-ExecuTorch @ 07516b672ef4b9a08400ced2d10454b0a2e1e584
+_CUDA_PROGRAMS = {
+    419_317_792: (  # cuda-int4-text-vision
+        "63f67d331fdcf2392f6c0bea2bc3e5112eedaae4ac8497f07d68a281d2593af9",
+        "da2155260ecdc829e8be1e80f110c09e3decdf17c061cfeecc4cda4501a9b83b",
+    ),
+    341_855_424: (  # cuda-int4-text
+        "ed08db4ac7ee460aaee8f187d73c0cf0b214ba35ae7f7a36b3bfb120bbd5f4c0",
+        "89097fd6637d480687dce243f55eac699c4ca4d7f1927427e8385a8ca8d71e9a",
+    ),
+    122_523_120: (  # cuda-nvfp4-text-vision
+        "a93620c0e2c5338f43aa1c324ea9ca3bca429ec12c2ff17b68636b9e2dde1592",
+        "10a4077cad717032af3755e52231f865b777edbb6f429e32fb9276eb1fa8c82a",
+    ),
+    101_060_720: (  # cuda-nvfp4-text
+        "d4f4e28bd6d9fb2af4f9833a98489d20d4de9793b65d9cae4bbc7e44b1866c03",
+        "e1a664676c296bbbc3cd6c3ea351874010d369109a1d249555c759ad3965d305",
+    ),
+}
+
+
+def cuda_program(model: Path, stack: ExitStack) -> Path:
+    """Keep the snapshot intact when loading the CUDA exports affected by #82."""
+    digests = _CUDA_PROGRAMS.get(model.stat().st_size)
+    if digests is None:
+        return model
+    original, expected = digests
+    with model.open("rb") as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_COPY) as data:
+        if hashlib.sha256(data).hexdigest() != original:
+            return model
+
+        # glibc 2.41+ rejects dlopen of the embedded AOTI libraries on a
+        # non-executable stack. In these exact exports every match is an
+        # ELF64 PT_GNU_STACK header. Drop PF_X without changing any offsets.
+        header = struct.pack("<II", 0x6474E551, 7)
+        pos = data.find(header)
+        while pos != -1:
+            data[pos + 4] = 6  # PF_R | PF_W
+            pos = data.find(header, pos + len(header))
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise ValueError("Unexpected CUDA program digest after clearing executable stack flags")
+
+        directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="muse-cuda-")))
+        prepared = directory / "model.pte"
+        prepared.write_bytes(data)
+    # Look up companions beside the snapshot link, not its resolved blob.
+    for name in ("aoti_cuda_blob.ptd", "pos_embed.bin"):
+        companion = model.with_name(name)
+        if companion.is_file():
+            (directory / name).symlink_to(companion.absolute())
+    return prepared
