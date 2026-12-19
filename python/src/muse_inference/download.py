@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import platform
 import sys
@@ -32,6 +33,7 @@ from pydantic import model_validator
 from .catalog import (
     DFLASH_DRAFTS,
     MODEL_SUFFIXES,
+    SHA256_DIGEST,
     ModelExport,
     ModelSource,
     ModelVersion,
@@ -617,16 +619,46 @@ def _select_model(files: dict[str, int | None], directory: str, vision: str | No
     return models[0]
 
 
+def _follows_release_branch(source: ModelSource) -> bool:
+    return (
+        source.repo_id == "meta-models/Muse-Glimmer-1.5-30B-ExecuTorch"
+        and source.revision == "main" and bool(source.files) and not source.sha256
+    )
+
+
+def _release_receipt(source: ModelSource, snapshot: Path) -> Path:
+    # Selections and Hub refs can change independently. Only reuse digests verified for this
+    # particular repo, commit and export, even if the user switches variants or clears their selection.
+    key = hashlib.sha256(json.dumps([source.repo_id, snapshot.name, source.directory]).encode()).hexdigest()
+    return default_model_file().parent / "verified-exports" / f"{key}.json"
+
+
+def _cached_source(source: ModelSource, snapshot: Path) -> ModelSource | None:
+    if not _follows_release_branch(source):
+        return source
+    try:
+        digests = json.loads(_release_receipt(source, snapshot).read_text())
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(digests, dict) or set(digests) != set(source.files)
+            or not all(isinstance(v, str) and SHA256_DIGEST.fullmatch(v) for v in digests.values())):
+        return None
+    return source.model_copy(update={"sha256": digests})
+
+
 def pull(version: str, variant: str | None = None, force: bool = False) -> Path:
     source = _model_source(version, variant)
     if not force and source.files is not None:
         local = _local_export(source)
         complete = local is not None and all(p.is_file() for p in local[1])
-        if complete and _cached_files_match(source, local[1], _snapshot_root(local[0], source)):
-            model = local[0]
-            _save_default(model, source)
-            print(f"Using downloaded model: {model.name}", flush=True)
-            return model
+        if complete:
+            snapshot = _snapshot_root(local[0], source)
+            cached_source = _cached_source(source, snapshot)
+            if cached_source is not None and _cached_files_match(cached_source, local[1], snapshot):
+                model = local[0]
+                _save_default(model, cached_source)
+                print(f"Using downloaded model: {model.name}", flush=True)
+                return model
         # A snapshot can come back without some listed files; name them as for a snapshot found file by file.
         if local is None:
             missing = _missing_cached_files(source)
@@ -639,7 +671,16 @@ def pull(version: str, variant: str | None = None, force: bool = False) -> Path:
                   file=sys.stderr, flush=True)
     repo_id = source.repo_id
     try:
-        info = HfApi().model_info(repo_id, revision=source.revision, files_metadata=True)
+        # A release branch moves. Let the Hub resolve it once, download the declared files together,
+        # and record its local branch ref so a subsequent pull can find the snapshot offline.
+        snapshot = None
+        if _follows_release_branch(source):
+            print(f"Downloading {source.directory} from {source.revision}", flush=True)
+            snapshot = Path(snapshot_download(
+                repo_id, revision=source.revision, force_download=force,
+                allow_patterns=[str(PurePosixPath(source.directory) / name) for name in source.files],
+            ))
+        info = HfApi().model_info(repo_id, revision=snapshot.name if snapshot else source.revision, files_metadata=True)
         files = {file.rfilename: file.size for file in info.siblings}
         filename = _select_model(files, source.directory, source.vision)
         _check_servable(filename, f"{version!r} export {filename!r}")
@@ -660,14 +701,30 @@ def pull(version: str, variant: str | None = None, force: bool = False) -> Path:
             # The Hub's own record of the file must match the catalog before anything downloads.
             if name in digests and isinstance(hub_digests.get(name), str) and hub_digests[name] != digests[name]:
                 raise ValueError(f"{repo_id} {name} at {info.sha} does not match the model catalog's SHA-256.")
-        print(f"Downloading {source.directory} ({_download_size(required, files)})", flush=True)
-        paths = [Path(hf_hub_download(repo_id, name, revision=info.sha, force_download=force)) for name in required]
+        if snapshot is not None:
+            # Pin bytes to this pull's resolved snapshot, not to a digest baked into the wheel.
+            if info.sha != snapshot.name:
+                raise ValueError("The Hub returned metadata for a different snapshot.")
+            for name in required:
+                digest = hub_digests.get(name)
+                if not isinstance(digest, str) or not SHA256_DIGEST.fullmatch(digest):
+                    raise ValueError(f"No Hub SHA-256 for {name} at {info.sha}.")
+                digests[name] = digest
+            paths = [export_file(snapshot / source.directory, str(PurePosixPath(name).relative_to(source.directory)))
+                     for name in required]
+        else:
+            print(f"Downloading {source.directory} ({_download_size(required, files)})", flush=True)
+            paths = [Path(hf_hub_download(repo_id, name, revision=info.sha, force_download=force)) for name in required]
         model = paths[0]
         for name, path in zip(required, paths):
+            if not path.is_file():
+                raise ValueError(f"Incomplete snapshot: missing {name} at {info.sha}.")
             if name in digests:
                 print(f"Verifying {PurePosixPath(name).name}", flush=True)
                 if _sha256(path) != digests[name]:
                     _discard(path)
+                    if snapshot is not None:
+                        raise ValueError(f"Downloaded {name} does not match the Hub SHA-256 at {info.sha}; the copy was removed.")
                     retry = (
                         "Check the model catalog's pin for this file." if force
                         else "Run pull again to download it afresh; if it fails again, check the catalog's pin."
@@ -700,6 +757,11 @@ def pull(version: str, variant: str | None = None, force: bool = False) -> Path:
         raise ValueError(f"Could not download {version}: {error.__cause__}") from error
 
     # Record exactly what was fetched, so removal and serve use those files and no neighbors.
+    if snapshot is not None:
+        verified = {str(PurePosixPath(name).relative_to(source.directory)): digests[name] for name in required}
+        receipt = _release_receipt(source, snapshot)
+        _write_atomic(receipt, json.dumps(verified))
+        source = source.model_copy(update={"sha256": verified})
     _save_default(model, source, [str(PurePosixPath(name).relative_to(source.directory)) for name in required])
     return model
 
@@ -750,17 +812,20 @@ def _sha256(path: Path) -> str:
 
 def _save_default(model: Path, source: ModelSource, files: list[str] | None = None) -> None:
     # Keep the snapshot path: resolving its symlink would lose neighboring files.
-    destination = default_model_file()
+    export = source.model_dump(include=set(ModelExport.model_fields))
+    if files is not None:
+        export["files"] = files
+    selected = PulledModel(path=model.absolute(), **export)
+    _write_atomic(default_model_file(), selected.model_dump_json(exclude_none=True))
+
+
+def _write_atomic(destination: Path, contents: str) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     file = tempfile.NamedTemporaryFile(mode="w", dir=destination.parent, delete=False)
     temporary = Path(file.name)
     try:
         with file:
-            export = source.model_dump(include=set(ModelExport.model_fields))
-            if files is not None:
-                export["files"] = files
-            selected = PulledModel(path=model.absolute(), **export)
-            file.write(selected.model_dump_json(exclude_none=True) + "\n")
+            file.write(contents + "\n")
         temporary.replace(destination)
     finally:
         temporary.unlink(missing_ok=True)
