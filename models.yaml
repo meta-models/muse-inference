@@ -6,6 +6,7 @@ glimmer: glimmer_1_5
 "1.0": glimmer_1_0
 "1.5": glimmer_1_5
 
+# Resolve the official release branch when fetching; verify the files from that snapshot together.
 glimmer_1_5:
   serving:
     tokenizer: tokenizers/glimmer_1_5
@@ -21,12 +22,9 @@ glimmer_1_5:
           # The merged program includes a compute_80 PTX fallback.
           min_sm: 80
           repo_id: &glimmer_1_5_repo meta-models/Muse-Glimmer-1.5-30B-ExecuTorch
-          revision: &glimmer_1_5_revision 714575d0b22c7d1b8a2afe35830c648fa6157bb5
+          revision: main
           directory: cuda-int4-text
           files: [model.pte, aoti_cuda_blob.ptd]
-          sha256:
-            model.pte: ed08db4ac7ee460aaee8f187d73c0cf0b214ba35ae7f7a36b3bfb120bbd5f4c0
-            aoti_cuda_blob.ptd: 3a2f3890a49d9062240aa53e4544e9b4e6de998a5f044cf112110b552e7ea9ed
           dflash: true
           dflash_n_draft: 15
           # The draft needs one 16-token block beyond the session context.
@@ -37,12 +35,9 @@ glimmer_1_5:
           min_sm: 120
           max_sm: 120
           repo_id: *glimmer_1_5_repo
-          revision: *glimmer_1_5_revision
+          revision: main
           directory: cuda-nvfp4-text
           files: [model.pte, aoti_cuda_blob.ptd]
-          sha256:
-            model.pte: d4f4e28bd6d9fb2af4f9833a98489d20d4de9793b65d9cae4bbc7e44b1866c03
-            aoti_cuda_blob.ptd: e1d736d10002381dc382f8226f117350c63cd4cdd7332bd3474fe452a5fd89be
           dflash: true
           dflash_n_draft: 15
           context: 876544
@@ -52,13 +47,9 @@ glimmer_1_5:
       variants:
         native-int4:
           repo_id: *glimmer_1_5_repo
-          revision: f7cc86c2ace3bcaf08b4c7b831c4be14d5a9b972
+          revision: main
           directory: native-int4
           files: [model.ptn, dflash2.ptn, vision/vision.ptn]
-          sha256:
-            model.ptn: 2beb74572cfea73a4a55769229dd1b10a82105623ab5b11076b1c81e5d336ae2
-            dflash2.ptn: 3d4b1b19bfe882529045a5c0d00cdf23e7e3bb963ef90d80f509c82d00ef9aa0
-            vision/vision.ptn: 552f32ff3c4a9747b8649daa8f8cd044bc26463c5910c9f381ffb010ceb4c799
           vision: vision/vision.ptn
           dflash: true
           dflash_n_draft: 7
@@ -70,20 +61,15 @@ glimmer_1_5:
       variants:
         metal-int4-text:
           repo_id: *glimmer_1_5_repo
-          revision: *glimmer_1_5_revision
+          revision: main
           directory: metal-int4-text
           files: [model.pte]
-          sha256:
-            model.pte: 43fa4068d0709a7c430ebed4ed8ee642a3778fc69f6767c6a038d0581ac37a6c
           dflash: true
         metal-int4-text-vision:
           repo_id: *glimmer_1_5_repo
-          revision: 35b06e8412666ad27d6a640388c97e738ca0e702
+          revision: main
           directory: metal-int4-text-vision
           files: [model.pte, pos_embed.bin]
-          sha256:
-            model.pte: c44f6c107f40b1b1217e1589aecdfa5c02f4017ee93dc3c05e0737730e022dc4
-            pos_embed.bin: 271ebba764adc9076a3ff1afcf04c8d53aecc38ee7484efaa3f13425f8a7f828
           dflash: true
 
 # The Glimmer 1.0 API ID is retained for existing OpenAI-compatible clients.

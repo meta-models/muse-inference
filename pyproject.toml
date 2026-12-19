@@ -8,7 +8,7 @@ backend-path = ["build_backend"]
 
 [project]
 name = "muse-inference"
-version = "0.1.0rc5"
+version = "0.1.0rc6"
 description = "First-party standalone inference engine for running Meta's Muse models locally"
 dynamic = ["readme", "urls"]
 license = "Apache-2.0"
