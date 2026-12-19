@@ -1242,6 +1242,8 @@ def test_cuda_glimmer_recommends_pulls_and_serves_the_device_variant(hub, publis
     (75, ["--variant", "cuda-nvfp4-text"], "cuda-nvfp4-text", 120),
     (80, ["--variant", "cuda-nvfp4-text"], "cuda-nvfp4-text", 120),
     (119, ["--variant", "cuda-nvfp4-text", "--force"], "cuda-nvfp4-text", 120),
+    (79, ["--variant", "cuda-int4-text-vision"], "cuda-int4-text-vision", 80),
+    (119, ["--variant", "cuda-nvfp4-text-vision"], "cuda-nvfp4-text-vision", 120),
 ])
 def test_cuda_minimum_sm_applies_to_pulls_and_listing(hub, monkeypatch, capsys, sm, options, variant, minimum):
     monkeypatch.setattr(download.platform, "system", lambda: "Linux")
@@ -1277,6 +1279,7 @@ def test_cuda_catalog_refuses_inverted_sm_bounds():
 @pytest.mark.parametrize("sm", [121, 130])
 @pytest.mark.parametrize("name,options", [
     ("glimmer", []), ("1.5", ["--force"]), ("glimmer_1_5", ["--variant", "cuda-nvfp4-text"]),
+    ("glimmer_1_5", ["--variant", "cuda-nvfp4-text-vision"]),
 ])
 def test_cuda_refuses_unsupported_nvfp4_before_cache_or_hub(hub, monkeypatch, capsys, sm, name, options):
     monkeypatch.setattr(download.platform, "system", lambda: "Linux")
@@ -1288,7 +1291,8 @@ def test_cuda_refuses_unsupported_nvfp4_before_cache_or_hub(hub, monkeypatch, ca
     hub.state.write_text("/previous/model.pte")
     assert main(["pull", name, *options]) == 1
     error = capsys.readouterr().err
-    assert f"cuda-nvfp4-text does not support SM{sm}" in error
+    variant = options[1] if "--variant" in options else "cuda-nvfp4-text"
+    assert f"{variant} does not support SM{sm}" in error
     assert f"muse-inference pull {name} --variant cuda-int4-text" in error
     probe.assert_called_once_with()
     download.snapshot_download.assert_not_called()
@@ -1433,12 +1437,27 @@ def test_metal_glimmer_pulls_and_serves_the_1_5_snapshot(hub, publish_snapshot, 
     assert settings.reasoning_efforts == ["low", "medium", "high", "xhigh"]
 
 
-def test_metal_1_5_vision_variant_pulls_sidecar_and_serves_offline(hub, publish_snapshot, monkeypatch, vision_pte):
-    variant = "metal-int4-text-vision"
+@pytest.mark.parametrize("variant,sm,context", [
+    ("metal-int4-text-vision", None, None),
+    ("cuda-int4-text-vision", 80, 1048560),
+    ("cuda-int4-text-vision", 120, 1048560),
+    ("cuda-nvfp4-text-vision", 120, 876544),
+])
+def test_1_5_vision_variant_pulls_sidecars_and_serves_offline(
+    hub, publish_snapshot, monkeypatch, vision_pte, variant, sm, context,
+):
+    names = [f"{variant}/model.pte"]
+    if sm is not None:
+        monkeypatch.setattr(download.platform, "system", lambda: "Linux")
+        monkeypatch.setattr(download.platform, "machine", lambda: "x86_64")
+        monkeypatch.setattr(download, "installed_backend", lambda: "cuda")
+        monkeypatch.setattr(download, "cuda_sm", lambda: sm)
+        names.append(f"{variant}/aoti_cuda_blob.ptd")
+    names.append(f"{variant}/pos_embed.bin")
     source = download._model_source("glimmer_1_5", variant)
     assert source.repo_id == "meta-models/Muse-Glimmer-1.5-30B-ExecuTorch"
-    names = [f"{variant}/model.pte", f"{variant}/pos_embed.bin"]
-    publish_snapshot(*names, f"{variant}/provenance/provenance.json", "metal-int4-text/model.pte",
+    text_variant = variant.removesuffix("-vision")
+    publish_snapshot(*names, f"{variant}/provenance/provenance.json", f"{text_variant}/model.pte",
                      payloads={names[0]: vision_pte})
     pull = ["pull", "glimmer_1_5", "--variant", variant]
     assert main(pull) == 0
@@ -1453,7 +1472,13 @@ def test_metal_1_5_vision_variant_pulls_sidecar_and_serves_offline(hub, publish_
     assert model == hub.snapshot / names[0]
     assert settings.model_id == "glimmer_1_5" and settings.dflash
     options = runtime.server_options(model, settings)
-    assert options[options.index("--pos-embed-path") + 1] == str(hub.snapshot / names[1])
+    assert options[options.index("--pos-embed-path") + 1] == str(model.with_name("pos_embed.bin"))
+    if sm is not None:
+        assert settings.context == context and settings.dflash_n_draft == 15
+        assert options[options.index("--data-path") + 1] == str(model.with_name("aoti_cuda_blob.ptd"))
+    else:
+        assert "--data-path" not in options
+    assert_snapshot_pull(hub, source, names)
 
 
 def test_main_cache_stays_offline_until_force_resolves_the_new_tip(hub, publish_snapshot):
@@ -1677,7 +1702,10 @@ def test_backend_groups_are_one_per_platform_and_engine(tmp_path, monkeypatch, b
 
 
 def test_only_official_1_5_exports_follow_main():
-    floating = {"metal-int4-text", "metal-int4-text-vision", "cuda-int4-text", "cuda-nvfp4-text", "native-int4"}
+    floating = {
+        "metal-int4-text", "metal-int4-text-vision", "cuda-int4-text", "cuda-int4-text-vision",
+        "cuda-nvfp4-text", "cuda-nvfp4-text-vision", "native-int4",
+    }
     for version, model in model_catalog.load_catalog().models.items():
         for variant, sources in model.variants.items():
             for source in sources.values():

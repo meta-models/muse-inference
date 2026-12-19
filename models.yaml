@@ -29,6 +29,15 @@ glimmer_1_5:
           dflash_n_draft: 15
           # The draft needs one 16-token block beyond the session context.
           context: 1048560
+        cuda-int4-text-vision:
+          min_sm: 80
+          repo_id: *glimmer_1_5_repo
+          revision: main
+          directory: cuda-int4-text-vision
+          files: [model.pte, aoti_cuda_blob.ptd, pos_embed.bin]
+          dflash: true
+          dflash_n_draft: 15
+          context: 1048560
         cuda-nvfp4-text:
           prefer_from_sm: 120
           # The pinned CUDA delegates have SM120 kernels and no PTX fallback.
@@ -38,6 +47,16 @@ glimmer_1_5:
           revision: main
           directory: cuda-nvfp4-text
           files: [model.pte, aoti_cuda_blob.ptd]
+          dflash: true
+          dflash_n_draft: 15
+          context: 876544
+        cuda-nvfp4-text-vision:
+          min_sm: 120
+          max_sm: 120
+          repo_id: *glimmer_1_5_repo
+          revision: main
+          directory: cuda-nvfp4-text-vision
+          files: [model.pte, aoti_cuda_blob.ptd, pos_embed.bin]
           dflash: true
           dflash_n_draft: 15
           context: 876544
