@@ -721,6 +721,7 @@ chmod +x "$2/bin/rocm-sdk"; fi
     ([90402, 90402], "gfx942", "gfx942"),
     ([90010], "", "gfx90a"),
     ([110000], "", "gfx1100"),
+    ([110501], "", "gfx1151"),
     ([90402], "gfx950", "MUSE_INFERENCE_ROCM_GPU is gfx950, but the runner's GPU is gfx942"),
     ([90402, 90500], "", "several GPU architectures (gfx942 gfx950)"),
     ([], "", "No readable AMD GPU found"),

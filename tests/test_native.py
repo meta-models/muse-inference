@@ -1276,8 +1276,9 @@ def test_architecture_names_come_from_kfd_topology(amd_host):
 @pytest.mark.parametrize(("versions", "kernels"), [
     ([90402], ["gfx942/TensileLibrary_Type_HH_Contraction_gfx942.dat"]),
     ([110000], ["TensileLibrary_Type_HH_Contraction_gfx1100.dat"]),
+    ([110501], ["gfx1151/TensileLibrary_Type_I8I_HPA_Contraction_l_Alik_Bjlk_Cijk_Dijk_gfx1151.dat"]),
     ([90402, 110000], ["gfx942/Kernels.so-000-gfx942.hsaco", "Kernels.so-000-gfx1100.hsaco"]),
-], ids=["per-arch folder", "named files", "both"])
+], ids=["per-arch folder", "named files", "Strix Halo", "both"])
 def test_gpus_with_rocblas_kernels_serve_on_the_gpu(amd_host, capsys, versions, kernels):
     amd_host(versions, kernels)
     assert glimmer.resolve_native_device(load_settings({"native_device": "auto"})).native_device == "gpu"
@@ -1287,9 +1288,10 @@ def test_gpus_with_rocblas_kernels_serve_on_the_gpu(amd_host, capsys, versions, 
 @pytest.mark.parametrize(("versions", "kernels", "missing"), [
     ([90500], [], "gfx950; install rocm-sdk-device-gfx950==10.0.0"),
     ([90500], ["gfx942/Kernels.so-000-gfx942.hsaco"], "gfx950; install rocm-sdk-device-gfx950==10.0.0"),
+    ([110501], ["gfx1100/Kernels.so-000-gfx1100.hsaco"], "gfx1151; install rocm-sdk-device-gfx1151==10.0.0"),
     ([90402, 90500], ["gfx942/Kernels.so-000-gfx942.hsaco"], "gfx950; install rocm-sdk-device-gfx950==10.0.0"),
     ([90402, 110000], [], "gfx1100, gfx942; install rocm-sdk-device-gfx1100==10.0.0 and rocm-sdk-device-gfx942==10.0.0"),
-], ids=["none installed", "wrong architecture", "one of two", "both missing"])
+], ids=["none installed", "wrong architecture", "Strix Halo with gfx1100", "one of two", "both missing"])
 def test_missing_rocblas_kernels_fall_back_to_the_cpu_or_refuse(amd_host, capsys, versions, kernels, missing):
     amd_host(versions, kernels)
     assert glimmer.resolve_native_device(load_settings({"native_device": "auto"})).native_device == "cpu"

@@ -1,6 +1,6 @@
 # AMD GPUs (ROCm)
 
-The ROCm build is published on [GitHub Releases](https://github.com/meta-models/muse-inference/releases) only, as the `+rocm10.0` wheel (`muse_inference-<version>+rocm10.0-py3-none-manylinux_2_34_x86_64.whl`). It needs x86-64 Linux with glibc 2.34+, the AMD GPU driver, and the ROCm 10.0 runtime. It has been run on the AMD Instinct MI300X (gfx942); it also carries untested GPU code for gfx908, gfx90a, gfx950, gfx1010–gfx1012, gfx1030–gfx1036, gfx1100–gfx1103, gfx1150–gfx1152, gfx1200 and gfx1201.
+The ROCm build is published on [GitHub Releases](https://github.com/meta-models/muse-inference/releases) only, as the `+rocm10.0` wheel (`muse_inference-<version>+rocm10.0-py3-none-manylinux_2_34_x86_64.whl`). It needs x86-64 Linux with glibc 2.34+, the AMD GPU driver, and the ROCm 10.0 runtime. It has been run on the AMD Instinct MI300X (gfx942) and reported working on AMD Ryzen AI Max+ 395 / Radeon 8060S (Strix Halo, gfx1151, not covered by CI); it also carries untested GPU code for gfx908, gfx90a, gfx950, gfx1010–gfx1012, gfx1030–gfx1036, gfx1100–gfx1103, gfx1150, gfx1152, gfx1200 and gfx1201.
 
 <a id="install"></a>
 
@@ -17,6 +17,8 @@ For an MI300X or MI325X, use `rocm-sdk-device-gfx942`; for an MI350X or MI355X, 
 ```sh
 for f in /sys/class/kfd/kfd/topology/nodes/*/properties; do awk '$1 == "gfx_target_version" && $2 { printf "gfx%d%x%x\n", int($2 / 10000), int($2 / 100) % 100, $2 % 100 }' "$f" 2>/dev/null; done | sort -u
 ```
+
+For example, a Ryzen AI Max+ 395 with Radeon 8060S (Strix Halo) reports `gfx_target_version 110501`. The command above prints `gfx1151`, so use `rocm-sdk-device-gfx1151==10.0.0`. To check GPU execution without silently measuring CPU fallback, pass `--native-device gpu` to `serve`. For single- or low-concurrency decode on Strix Halo UMA, passing `--dflash-n-draft 15` uses the full Glimmer 1.5 DFlash2 block width (measured ~24–30 → 31–55 tok/s on a 128 GB Ryzen AI Max+ 395 vs. the default of 7). Note that DFlash output is not currently reproducible run to run on gfx1151 (both `n_draft=7` and `n_draft=15` drift between identical greedy runs, whereas `--no-dflash` repeats exactly).
 
 ## Install the ROCm wheel
 
