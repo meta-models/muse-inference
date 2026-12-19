@@ -54,6 +54,18 @@ muse-inference pull glimmer_1_5
 muse-inference serve
 ```
 
+On Apple silicon and CUDA, the default checkpoint is text-only. To use images, replace the `pull` command above with **one** of the following, then run `muse-inference serve`:
+
+```sh
+# Apple silicon
+muse-inference pull glimmer_1_5 --variant metal-int4-text-vision
+
+# CUDA INT4 (SM80+)
+muse-inference pull glimmer_1_5 --variant cuda-int4-text-vision
+
+# CUDA NVFP4 (SM120 only)
+muse-inference pull glimmer_1_5 --variant cuda-nvfp4-text-vision
+```
 
 ## Other setup options
 
