@@ -2144,7 +2144,7 @@ def test_rocm_glimmer_pulls_1_5_with_vision_and_dflash2(hub, publish_snapshot, r
     assert settings.tokenizer == "tokenizers/glimmer_1_5"
     assert settings.native_vision_ptn == str(directory / "vision/vision.ptn")
     assert settings.dflash and settings.dflash_draft == str(directory / "dflash2.ptn")
-    assert settings.dflash_n_draft == 7
+    assert settings.dflash_n_draft == 15
     assert settings.native_kv_storage == "q4_1" and settings.context == 131072
     assert main(["serve", "--native-kv-storage", "fp16", "--no-dflash"]) == 0
     assert serve.call_args.args[1].native_kv_storage == "fp16" and not serve.call_args.args[1].dflash
