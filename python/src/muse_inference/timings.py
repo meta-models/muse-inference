@@ -4,6 +4,7 @@
 """Expose the serving adapter's per-turn HUD measurements on timed requests."""
 
 import json
+import logging
 from contextvars import ContextVar
 
 from starlette.datastructures import Headers, MutableHeaders
@@ -12,23 +13,57 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from .constants import LEGACY_TIMINGS_HEADER, TIMINGS_HEADER
 
 _request: ContextVar[Scope | None] = ContextVar("muse_inference_timed_request", default=None)
+# A child of uvicorn's server log, so turn lines print with the server's own messages.
+log = logging.getLogger("uvicorn.error.timings")
+
+
+def _round(value, digits=1):
+    return None if value is None else round(value, digits)
+
+
+def turn_record(turn) -> dict:
+    """The worker's measurements of one finished turn, as ``--log-timings`` logs them."""
+    ttft = None if turn.first_output is None else (turn.first_output - turn.started) * 1000
+    total = None if turn.ended is None else (turn.ended - turn.started) * 1000
+    return {
+        "turn": turn.number,
+        "session": turn.session_id,
+        "state": turn.state,
+        "prompt_tokens": turn.prompt_tokens,
+        "reused_prompt_tokens": turn.reused_tokens,
+        "completion_tokens": turn.output_tokens,
+        "ttft_ms": _round(ttft),
+        "prefill_tok_s": _round(turn.prefill_rate),
+        "decode_tok_s": _round(turn.decode_rate, 2),
+        "total_ms": _round(total),
+    }
 
 
 class RequestMetrics:
-    """Keep the HUD collector and associate its turn with the requesting client."""
+    """Keep the HUD collector and associate its turn with the requesting client.
 
-    def __init__(self, metrics, hud_enabled: bool):
+    With ``log_timings`` every turn is measured, and each finished turn logs one
+    ``turn timings {json}`` line (``turn_record``) to the server log."""
+
+    def __init__(self, metrics, hud_enabled: bool, log_timings: bool = False):
         self.metrics = metrics
         self.hud_enabled = hud_enabled
+        self.log_timings = log_timings
 
     def begin(self, session_id):
         scope = _request.get()
-        if scope is None and not self.hud_enabled:
+        if scope is None and not (self.hud_enabled or self.log_timings):
             return None
         turn = self.metrics.begin(session_id)
         if scope is not None:
             scope["muse_inference.turn"] = turn
         return turn
+
+    def finish(self, turn, state: str = "done") -> None:
+        already = turn is None or turn.ended is not None
+        self.metrics.finish(turn, state)
+        if self.log_timings and not already:
+            log.info("turn timings %s", json.dumps(turn_record(turn)))
 
     def __getattr__(self, name):
         return getattr(self.metrics, name)

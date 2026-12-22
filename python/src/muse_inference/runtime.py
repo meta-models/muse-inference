@@ -164,7 +164,9 @@ def serve(
 
         app = glimmer.build_app(model, settings, api_dialect=api_dialect, evict_idle_sessions=evict_idle_sessions)
         hud = app.state.telemetry
-        app.state.telemetry = RequestMetrics(hud if hud is not None else Metrics(), hud is not None)
+        app.state.telemetry = RequestMetrics(
+            hud if hud is not None else Metrics(), hud is not None, log_timings=settings.log_timings,
+        )
         app.add_middleware(TimingHeaders)
         if queue_requests:
             app = QueuedRequests(app, settings.concurrency)

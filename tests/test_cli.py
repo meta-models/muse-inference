@@ -78,6 +78,18 @@ def test_help_and_model_listing_survive_invalid_defaults(tmp_path, monkeypatch, 
     assert not capsys.readouterr().err
 
 
+@pytest.mark.parametrize("args,expected", [([], False), (["--log-timings"], True), (["--no-log-timings"], False)])
+def test_log_timings_reaches_the_server(tmp_path, monkeypatch, args, expected):
+    from muse_inference import runtime
+
+    model = tmp_path / "model.pte"
+    model.touch()
+    serve = Mock()
+    monkeypatch.setattr(runtime, "serve", serve)
+    assert main(["serve", "--model", str(model), *args]) == 0
+    assert serve.call_args.args[1].log_timings is expected
+
+
 @pytest.mark.parametrize("override", ["cli", "config"])
 def test_valid_override_repairs_invalid_default_before_validation(tmp_path, monkeypatch, override):
     from muse_inference import config, runtime

@@ -58,6 +58,15 @@ prefix_checkpoint_prompt_end = "every"
 # Draft proposals per step when DFlash is enabled. 0 uses the exported maximum.
 dflash_n_draft = 7
 
+# Log each request's server-side timings to the server log, one line per request:
+#   turn timings {"turn": 3, "session": null, "state": "done", "prompt_tokens": 622,
+#   "reused_prompt_tokens": 0, "completion_tokens": 512, "ttft_ms": 322.5,
+#   "prefill_tok_s": 1949.8, "decode_tok_s": 27.88, "total_ms": 18693.1}
+# The worker measures prefill and decode; ttft_ms and total_ms run from the request's
+# arrival. Requests can also ask for these values with the x-muse-inference-timings: 1
+# header (non-streaming responses).
+log_timings = false
+
 
 # Default decoding mode for a local .pte. A pulled model supplies its own mode;
 # a .ptn follows [backends.native] dflash instead.
