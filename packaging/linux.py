@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+from collections import Counter
 from pathlib import Path
 
 SYSTEM_LIBRARIES = {
@@ -30,6 +31,67 @@ ROCM_RUNTIME_LIBRARIES = {
 ROCM_SONAMES = {"6": "6", "7": "7", "10": "7"}
 CXX_RUNTIME_LIBRARIES = {"libstdc++.so.6", "libgcc_s.so.1"}
 CXX_RUNTIME_VERSION = "GLIBCXX_3.4.30"
+
+
+def parse_cuda_architectures(spec: str) -> tuple[frozenset[str], frozenset[str]]:
+    """Parse a TORCH_CUDA_ARCH_LIST string into required cubin and PTX SM names."""
+    if not isinstance(spec, str):
+        raise ValueError(f"Invalid CUDA architecture list: {spec!r}")
+    tokens = [token for token in re.split(r"[\s;]+", spec.strip()) if token]
+    if not tokens:
+        raise ValueError(f"Invalid CUDA architecture list: {spec!r}")
+    cubins: set[str] = set()
+    ptxs: set[str] = set()
+    for token in tokens:
+        match = re.fullmatch(r"(\d+)\.(\d)([af])?(\+PTX)?", token)
+        if not match:
+            raise ValueError(f"Invalid CUDA architecture entry {token!r} in {spec!r}")
+        arch = f"sm_{int(match[1]) * 10 + int(match[2])}{match[3] or ''}"
+        cubins.add(arch)
+        if match[4]:
+            ptxs.add(arch)
+    return frozenset(cubins), frozenset(ptxs)
+
+
+def find_cuobjdump() -> str:
+    """Locate cuobjdump from the configured CUDA toolkit or PATH."""
+    candidates: list[Path] = []
+    for var in ("CUDA_HOME", "CUDA_PATH"):
+        setting = os.environ.get(var)
+        if setting:
+            candidates.append(Path(setting).expanduser() / "bin/cuobjdump")
+    found = shutil.which("cuobjdump")
+    if found:
+        candidates.append(Path(found))
+    candidates.extend((Path("/usr/local/cuda-13.2/bin/cuobjdump"), Path("/usr/local/cuda/bin/cuobjdump")))
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    raise ValueError("cuobjdump not found; set CUDA_HOME or add the CUDA toolkit bin directory to PATH")
+
+
+def has_cuda_fatbin(binary: Path) -> bool:
+    """Whether an ELF binary carries embedded CUDA device code sections."""
+    sections = readelf("-S", "--wide", str(binary))
+    return any(re.search(r"\s(?:\.nv_fatbin|__nv_relfatbin)\s", line) for line in sections.splitlines())
+
+
+def cuda_device_code(binary: Path) -> tuple[dict[str, int], dict[str, int]]:
+    """Return per-SM cubin and PTX counts reported by cuobjdump for a CUDA binary."""
+    output = subprocess.check_output(
+        [find_cuobjdump(), "--all-fatbin", "--list-elf", "--list-ptx", str(binary)],
+        text=True,
+        stderr=subprocess.STDOUT,
+        env={**os.environ, "LC_ALL": "C"},
+    )
+    cubins: Counter[str] = Counter()
+    ptxs: Counter[str] = Counter()
+    for line in output.splitlines():
+        if match := re.match(r"^\s*ELF file\s+\d+:\s+.*\.(?:sm|compute)_(\d+[af]?)\.cubin\s*$", line):
+            cubins[f"sm_{match[1]}"] += 1
+        elif match := re.match(r"^\s*PTX file\s+\d+:\s+.*\.(?:sm|compute)_(\d+[af]?)\.ptx\s*$", line):
+            ptxs[f"sm_{match[1]}"] += 1
+    return dict(cubins), dict(ptxs)
 
 
 def readelf(*args: str) -> str:

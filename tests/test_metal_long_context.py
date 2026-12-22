@@ -13,13 +13,14 @@ from threading import Barrier
 
 import pytest
 from fastapi.testclient import TestClient
-from muse_inference import glimmer
+from muse_inference import download, glimmer
 from muse_inference.config import load_settings
 from muse_inference.runtime import resolve_model
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires the Metal worker")
-def test_long_context_kv_capacity_is_per_session(monkeypatch):
+@pytest.mark.parametrize("profile", ["eight_sessions", "catalog_default"])
+def test_long_context_kv_capacity_is_per_session(monkeypatch, profile):
     path = os.environ.get("MUSE_INFERENCE_METAL_LONG_CONTEXT_MODEL")
     if not path:
         pytest.skip("set MUSE_INFERENCE_METAL_LONG_CONTEXT_MODEL to a local Glimmer 1.5 Metal export")
@@ -27,12 +28,17 @@ def test_long_context_kv_capacity_is_per_session(monkeypatch):
     model = resolve_model(Path(path))
     assert model.suffix == ".pte"
     # One history fits the 4 GiB guard; sizing it for all sessions and prefix captures does not.
-    settings = load_settings({
-        "context": 917504,
-        "concurrency": 8,
-        "prefix_cache_entries": 1,
-        "kv_storage": "q4_gs32_zpf16",
-    })
+    if profile == "catalog_default":
+        source = download._model_source("glimmer_1_5")
+        settings = load_settings({}, model_defaults=source.model_dump(include={"context", "dflash"}, exclude_none=True))
+        assert settings.context == 1_048_576
+    else:
+        settings = load_settings({
+            "context": 917504,
+            "concurrency": 8,
+            "prefix_cache_entries": 1,
+            "kv_storage": "q4_gs32_zpf16",
+        })
     app = glimmer.build_app(model, settings, api_dialect="openai", evict_idle_sessions=False)
     with TestClient(app) as client:
         assert client.get("/health").status_code == 200

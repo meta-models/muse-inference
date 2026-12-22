@@ -84,12 +84,14 @@ glimmer_1_5:
           directory: metal-int4-text
           files: [model.pte]
           dflash: true
+          context: 1048576
         metal-int4-text-vision:
           repo_id: *glimmer_1_5_repo
           revision: main
           directory: metal-int4-text-vision
           files: [model.pte, pos_embed.bin]
           dflash: true
+          context: 1048576
 
 # The Glimmer 1.0 API ID is retained for existing OpenAI-compatible clients.
 # Variant names match checkpoint folders.

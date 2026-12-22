@@ -355,8 +355,9 @@ the runner's model moves to Glimmer 1.5. The matching `*_SMOKE_BUDGET_SCALE`
 variable multiplies the smoke's per-turn token budgets.
 
 On Mac, the Python 3.13 wheel tests also use the Glimmer 1.5 Metal export for
-[the long-context regression](../tests/test_metal_long_context.py). This requires
-an export supporting a 917,504-token context, but sends only short prompts.
+[the long-context regression](../tests/test_metal_long_context.py). It checks the
+1,048,576-token catalog default and the 917,504-token eight-session case. Both
+send short prompts: they verify startup and admission, not full-window inference.
 To run it locally with the wheel installed:
 
 ```sh
