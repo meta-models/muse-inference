@@ -168,7 +168,7 @@ def test_symbol_versions_are_checked_for_the_wheels_own_files(monkeypatch, requi
         assert check() == {}
 
 
-@pytest.mark.skipif(platform.system() != "Linux", reason="ELF test")
+@pytest.mark.skipif(platform.system() != "Linux" or platform.machine() != "x86_64", reason="x86-64 ELF test")
 @pytest.mark.parametrize("isa", [2, 4])
 def test_native_payload_enforces_x86_64_v2_baseline(tmp_path, isa):
     for tool in ("gcc", "readelf", "ldd"):
@@ -193,7 +193,7 @@ def test_native_payload_enforces_x86_64_v2_baseline(tmp_path, isa):
             check(binary)
 
 
-@pytest.mark.skipif(platform.system() != "Linux", reason="ELF test")
+@pytest.mark.skipif(platform.system() != "Linux" or platform.machine() != "x86_64", reason="x86-64 ELF test")
 @pytest.mark.parametrize(("name", "accepted"), [("libggml-cpu-haswell.so", True), ("libggml-cpu-x64.so", False)])
 def test_the_baseline_cpu_variant_keeps_to_x86_64_v2(tmp_path, name, accepted):
     # ggml falls back to the x64 variant on any x86-64 CPU; only the optimized ones may need more.
@@ -215,6 +215,31 @@ def test_the_baseline_cpu_variant_keeps_to_x86_64_v2(tmp_path, name, accepted):
     else:
         with pytest.raises(ValueError, match="exceeds the x86-64-v2 CPU baseline"):
             check(module)
+
+
+def test_wheel_tags_name_their_architecture():
+    check = runpy.run_path(str(ROOT / "packaging/check_wheel.py"))
+    for machine in ("x86_64", "aarch64"):
+        for tag in (f"py3-none-linux_{machine}", f"py3-none-manylinux_2_28_{machine}",
+                    f"py3-none-manylinux_2_34_{machine}"):
+            assert tag in check["LINUX_TAGS"] and check["tag_machine"](tag) == machine
+
+
+@pytest.mark.skipif(
+    platform.system() != "Linux" or platform.machine() not in ("x86_64", "aarch64"), reason="ELF test"
+)
+def test_native_payload_must_target_the_build_host(tmp_path):
+    for tool in ("gcc", "readelf", "ldd"):
+        if not shutil.which(tool):
+            pytest.skip(f"{tool} required for native packaging test")
+    (tmp_path / "worker.c").write_text("int main(void) { return 0; }\n")
+    binary = tmp_path / "worker"
+    subprocess.run(["gcc", str(tmp_path / "worker.c"), "-o", str(binary)], check=True)
+    check = runpy.run_path(str(ROOT / "packaging/linux.py"))["check_elf"]
+    check(binary)
+    other = "aarch64" if platform.machine() == "x86_64" else "x86_64"
+    with pytest.raises(ValueError, match=f"Expected an {other} ELF binary"):
+        check(binary, machine=other)
 
 
 @pytest.mark.skipif(platform.system() != "Linux", reason="ELF test")
@@ -324,7 +349,7 @@ def fixture_wheel(
     provenance,
     *,
     local=None,
-    tag="py3-none-manylinux_2_34_x86_64",
+    tag=f"py3-none-manylinux_2_34_{platform.machine()}",
     libraries=None,
     worker=(),
     notices=None,
@@ -620,12 +645,12 @@ def test_cuda_wheel_check_verifies_provenance_and_cuobjdump_architectures(tmp_pa
             libraries=shims,
         ))
 
-    # Local raw linux_x86_64 wheels built with native architectures stay allowed for source installs.
+    # Local raw linux_<machine> wheels built with native architectures stay allowed for source installs.
     output_file.write_text(_fake_cuobjdump_output([(("sm_80",), ())]))
     (tmp_path / "local-native").mkdir()
     check(fixture_wheel(
         tmp_path / "local-native",
         {"backend": "cuda", "cuda_version": "13.2", "cuda_architectures": "native"},
-        tag="py3-none-linux_x86_64",
+        tag=f"py3-none-linux_{platform.machine()}",
         libraries=shims,
     ))

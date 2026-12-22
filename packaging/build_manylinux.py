@@ -20,8 +20,15 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-IMAGE = "quay.io/pypa/manylinux_2_28_x86_64"
-TAG = "manylinux_2_28_x86_64"
+MACHINE = platform.machine()
+TAG = f"manylinux_2_28_{MACHINE}"
+IMAGE = f"quay.io/pypa/{TAG}"
+# Portable CUDA architectures per host: x86-64 data-center and RTX GPUs; on aarch64, GH200 (9.0),
+# GB200/GB300 (10.0), Jetson Thor (11.0) and DGX Spark (12.1). The +PTX entry covers newer GPUs.
+CUDA_ARCHITECTURES = {
+    "x86_64": "8.0 8.6 8.9 9.0 10.0 12.0+PTX",
+    "aarch64": "9.0 10.0 11.0 12.1+PTX",
+}
 
 
 def prepare_stb(recipe: Path, dest: Path) -> None:
@@ -108,9 +115,10 @@ def prepare(wheelhouse: Path) -> None:
         "--dest", str(wheelhouse),
     ]
     for minor in range(28, 16, -1):
-        command.extend(["--platform", f"manylinux_2_{minor}_x86_64"])
-    for legacy in ("manylinux2014", "manylinux2010", "manylinux1"):
-        command.extend(["--platform", f"{legacy}_x86_64"])
+        command.extend(["--platform", f"manylinux_2_{minor}_{MACHINE}"])
+    legacy_tags = ("manylinux2014",) if MACHINE == "aarch64" else ("manylinux2014", "manylinux2010", "manylinux1")
+    for legacy in legacy_tags:
+        command.extend(["--platform", f"{legacy}_{MACHINE}"])
     subprocess.run([*command, "build>=1.2,<2", *requirements], check=True)
 
     source_id = package_source_id(ROOT, wheelhouse)
@@ -139,8 +147,8 @@ def prepare(wheelhouse: Path) -> None:
 
 
 def build(image: str, wheelhouse: Path, output: Path) -> None:
-    if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
-        raise RuntimeError("The manylinux CUDA builder requires Linux x86_64.")
+    if platform.system() != "Linux" or MACHINE not in CUDA_ARCHITECTURES:
+        raise RuntimeError("The manylinux CUDA builder requires Linux x86_64 or aarch64.")
     source_id = package_source_id(ROOT, wheelhouse)
     archive = source_archive(wheelhouse, source_id)
     record = archive.parent / "source.json"
@@ -171,7 +179,7 @@ def build(image: str, wheelhouse: Path, output: Path) -> None:
         "--env", "MUSE_INFERENCE_STB_INCLUDE_DIR=/tmp/source/third-party/stb",
         "--env", f"MUSE_INFERENCE_FFMPEG_ARCHIVE=/inputs/wheels/{ffmpeg_input}",
         "--env", "MUSE_INFERENCE_BUILD_CACHE=/native-cache",
-        "--env", "TORCH_CUDA_ARCH_LIST=" + os.environ.get("TORCH_CUDA_ARCH_LIST", "8.0 8.6 8.9 9.0 10.0 12.0+PTX"),
+        "--env", "TORCH_CUDA_ARCH_LIST=" + os.environ.get("TORCH_CUDA_ARCH_LIST", CUDA_ARCHITECTURES[MACHINE]),
         "--env", "CMAKE_BUILD_PARALLEL_LEVEL=" + os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL", "8"),
     ]
     runtime = os.environ.get("MUSE_INFERENCE_CXX_RUNTIME_DIR")

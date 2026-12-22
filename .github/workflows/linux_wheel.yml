@@ -15,19 +15,31 @@ on:
       model-path:
         type: string
         required: true
+      platform:
+        description: Release platform, also the self-hosted runner label
+        type: string
+        default: linux-x86_64-cuda-13_2
+      wheel-platform:
+        description: auditwheel platform tag of the repaired wheel
+        type: string
+        default: manylinux_2_34_x86_64
+      cuda-architectures:
+        description: TORCH_CUDA_ARCH_LIST of the wheel's CUDA binaries
+        type: string
+        default: 8.0 8.6 8.9 9.0 10.0 12.0+PTX
 permissions:
   contents: read
 env:
-  RELEASE_PLATFORM: linux-x86_64-cuda-13_2
+  RELEASE_PLATFORM: ${{ inputs.platform }}
   CUDA_HOME: /usr/local/cuda-13.2
-  TORCH_CUDA_ARCH_LIST: 8.0 8.6 8.9 9.0 10.0 12.0+PTX
+  TORCH_CUDA_ARCH_LIST: ${{ inputs.cuda-architectures }}
   CMAKE_BUILD_PARALLEL_LEVEL: '16'
 jobs:
   build:
-    name: Build linux-x86_64-cuda-13_2
+    name: Build ${{ inputs.platform }}
     runs-on: &cuda-runner >-
-      ${{ fromJSON(inputs.hardware-label && format('["self-hosted","linux-x86_64-cuda-13_2",{0}]', toJSON(inputs.hardware-label))
-          || '["self-hosted","linux-x86_64-cuda-13_2"]') }}
+      ${{ fromJSON(inputs.hardware-label && format('["self-hosted",{0},{1}]', toJSON(inputs.platform), toJSON(inputs.hardware-label))
+          || format('["self-hosted",{0}]', toJSON(inputs.platform))) }}
     timeout-minutes: 90
     permissions:
       contents: read
@@ -60,8 +72,8 @@ jobs:
           nvcc --version
           uv pip install build auditwheel==6.8.2 patchelf==0.19.3.0
           python -m build --wheel --outdir build/raw-wheel
-          # check_wheel enforces our documented x86-64-v2 CPU baseline.
-          auditwheel repair --plat manylinux_2_34_x86_64 --only-plat --disable-isa-ext-check --wheel-dir dist build/raw-wheel/*.whl
+          # check_wheel enforces our documented x86-64-v2 CPU baseline on x86-64.
+          auditwheel repair --plat '${{ inputs.wheel-platform }}' --only-plat --disable-isa-ext-check --wheel-dir dist build/raw-wheel/*.whl
           python packaging/check_wheel.py dist/*.whl
       - name: Record platform artifact
         run: python packaging/release.py record --platform '${{ env.RELEASE_PLATFORM }}' dist
@@ -78,7 +90,7 @@ jobs:
             dist/SHA256SUMS
           if-no-files-found: error
   test:
-    name: Test linux-x86_64-cuda-13_2 (Python ${{ matrix.python }})
+    name: Test ${{ inputs.platform }} (Python ${{ matrix.python }})
     needs: build
     runs-on: *cuda-runner
     timeout-minutes: 30

@@ -40,7 +40,8 @@ glimmer_1_5:
           context: 1048560
         cuda-nvfp4-text:
           prefer_from_sm: 120
-          # The pinned CUDA delegates have SM120 kernels and no PTX fallback.
+          # The pinned CUDA delegates have SM120 kernels and no PTX fallback (the SM121
+          # library merged in for DGX Spark is aarch64 code, listed under cuda-aarch64).
           min_sm: 120
           max_sm: 120
           repo_id: *glimmer_1_5_repo
@@ -53,6 +54,33 @@ glimmer_1_5:
         cuda-nvfp4-text-vision:
           min_sm: 120
           max_sm: 120
+          repo_id: *glimmer_1_5_repo
+          revision: main
+          directory: cuda-nvfp4-text-vision
+          files: [model.pte, aoti_cuda_blob.ptd, pos_embed.bin]
+          dflash: true
+          dflash_n_draft: 15
+          context: 876544
+    # DGX Spark (GB10, SM121) runs Linux on aarch64 and pulls the same NVFP4 exports: merged
+    # (ExecuTorch's backends/cuda/merge_ptes.py), each carries an aarch64 SM121 library beside
+    # the x86-64 SM120 one, sharing the weights; the runtime loads the library for the GPU's SM.
+    cuda-aarch64:
+      platform: linux-aarch64
+      default_variant: cuda-nvfp4-text
+      variants:
+        cuda-nvfp4-text:
+          min_sm: 121
+          max_sm: 121
+          repo_id: *glimmer_1_5_repo
+          revision: main
+          directory: cuda-nvfp4-text
+          files: [model.pte, aoti_cuda_blob.ptd]
+          dflash: true
+          dflash_n_draft: 15
+          context: 876544
+        cuda-nvfp4-text-vision:
+          min_sm: 121
+          max_sm: 121
           repo_id: *glimmer_1_5_repo
           revision: main
           directory: cuda-nvfp4-text-vision

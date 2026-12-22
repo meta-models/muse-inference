@@ -89,9 +89,13 @@ def cuda_sm() -> int | None:
         return None
 
 
+# Linux hosts whose CUDA exports may set device-specific selection or compatibility rules.
+CUDA_PLATFORMS = frozenset({"linux-x86_64", "linux-aarch64"})
+
+
 def _cuda_variants(model: ModelVersion, target: str, engines: set[str]) -> dict[str, ModelSource]:
     """CUDA exports with device-specific selection or compatibility rules."""
-    if target != "linux-x86_64" or "pte" not in engines:
+    if target not in CUDA_PLATFORMS or "pte" not in engines:
         return {}
     return {
         name: source
