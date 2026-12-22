@@ -172,3 +172,57 @@ def test_external_template_is_per_app(app_for, current, tmp_path):
             == "CUSTOM/high:Hello<|start|>assistant"
         )
     assert strengths(worker_prompt(current)) == ["512"]
+
+
+def test_responses_text_and_function_history(current):
+    body = {
+        "model": "glimmer_1_5",
+        "instructions": "Be brief.",
+        "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": "Weather?"}]},
+            {"type": "function_call", "name": "weather", "call_id": "c1", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "Sunny"},
+        ],
+        "tools": [{"type": "function", "name": "weather", "parameters": {"type": "object"}}],
+        "reasoning": {"effort": "low"},
+    }
+    result = current.post("/v1/responses", json=body)
+    assert result.status_code == 200, result.text
+    response = result.json()
+    assert response["status"] == "completed"
+    prompt = bytes.fromhex(response["output"][0]["content"][0]["text"]).decode()
+    assert all(s in prompt for s in ("Be brief.", "Weather?", "weather", "Sunny"))
+    assert strengths(prompt) == ["8"]
+    assert response["usage"]["total_tokens"] >= 0
+
+
+def test_responses_stream(current):
+    import json
+
+    body = {"model": "glimmer_1_5", "input": "hello", "stream": True}
+    result = current.post("/v1/responses", json=body)
+    assert result.status_code == 200, result.text
+    events = [json.loads(line[6:]) for line in result.text.splitlines() if line.startswith("data: ")]
+    assert [e["sequence_number"] for e in events] == list(range(len(events)))
+    assert events[0]["type"] == "response.created"
+    assert events[0]["response"]["output"] == []
+    assert events[-1]["type"] == "response.completed"
+    text = "".join(e["delta"] for e in events if e["type"] == "response.output_text.delta")
+    assert "hello" in bytes.fromhex(text).decode()
+    assert events[-1]["response"]["output"][0]["content"][0]["text"] == text
+    assert events[-1]["response"]["usage"] is not None
+
+
+@pytest.mark.parametrize("options,status", [
+    ({"model": "missing"}, 404),
+    ({"store": True}, 400),
+    ({"previous_response_id": "resp_1"}, 400),
+    ({"input": [{"role": "user", "content": [{"type": "input_image"}]}]}, 400),
+    ({"max_output_tokens": 0}, 400),
+    ({"tools": [{"type": "web_search"}]}, 400),
+])
+def test_responses_errors(current, options, status):
+    body = {"model": "glimmer_1_5", "input": "hi", **options}
+    result = current.post("/v1/responses", json=body)
+    assert result.status_code == status, result.text
+    assert "error" in result.json()

@@ -58,7 +58,7 @@ class QueuedRequests:
         if (
             scope["type"] != "http"
             or scope["method"] != "POST"
-            or scope["path"] != "/v1/chat/completions"
+            or scope["path"] not in ("/v1/chat/completions", "/v1/responses")
         ):
             await self.app(scope, receive, send)
             return
