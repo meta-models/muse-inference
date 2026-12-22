@@ -18,6 +18,11 @@ source .venv/bin/activate
 
 Use x86-64 Linux with glibc 2.34 or newer and an NVIDIA driver that supports CUDA 13.2.
 
+For the affected Glimmer 1.5 CUDA exports, `serve` uses a temporary copy of the
+program without the executable-stack request that prevents loading on newer
+glibc versions. Allow up to 400 MiB of temporary disk space. The downloaded
+files stay unchanged and the weights are not copied.
+
 </details>
 
 <a id="amd-gpus-rocm"></a>

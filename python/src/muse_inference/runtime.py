@@ -15,6 +15,7 @@ from pathlib import Path
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import glimmer
+from ._pte import cuda_program
 from .catalog import DFLASH_DRAFTS, is_model
 from .config import Settings
 from .glimmer import server_options as server_options
@@ -162,6 +163,8 @@ def serve(
         from ._vendor.llm_server.worker_client import WorkerError
         from .timings import RequestMetrics, TimingHeaders
 
+        if platform.system() == "Linux" and model.suffix == ".pte":
+            model = cuda_program(model, stack)
         app = glimmer.build_app(model, settings, api_dialect=api_dialect, evict_idle_sessions=evict_idle_sessions)
         hud = app.state.telemetry
         app.state.telemetry = RequestMetrics(hud if hud is not None else Metrics(), hud is not None)
