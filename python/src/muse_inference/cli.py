@@ -17,7 +17,7 @@ CLIENTS = ("muse", "pi", "omp", "hermes", "opencode", "open-webui")
 UNADVERTISED_SETTINGS = frozenset({
     "tokenizer", "kv_storage", "helion_kernels", "helion_attention", "device_optimized_linears", "native_device",
     "native_dflash_on_cpu", "dflash_draft", "native_dflash_stats", "native_dflash_max_verify_rows",
-    "native_cpu_threads", "native_kv_storage", "native_vision_ptn", "default_max_tokens",
+    "native_cpu_threads", "native_kv_storage", "native_vision_ptn", "default_max_tokens", "log_timings",
 })
 
 
@@ -205,6 +205,11 @@ by the client on each request.""",
     command.add_argument(
         "--native-dflash-stats", action=argparse.BooleanOptionalAction, default=None,
         help="Log each DFlash generation's draft acceptance to the server log (.ptn models; diagnostic)",
+    )
+    command.add_argument(
+        "--log-timings", action=argparse.BooleanOptionalAction, default=None,
+        help="Log each request's server-side timings (time to first token, prefill and decode tok/s, token "
+        f"counts) to the server log as one JSON line, for benchmarks (default: {default_value('log_timings')})",
     )
     command.add_argument(
         "--dflash-draft",

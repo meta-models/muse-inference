@@ -46,6 +46,7 @@ class Settings(BaseModel):
     native_cpu_threads: int = Field(default=0, ge=0)
     native_kv_storage: Literal["fp16", "q4_1"] = "fp16"
     native_vision_ptn: str | None = None
+    log_timings: bool = False
 
 
 # [backends.native] holds the settings of .ptn models, under these names, whatever the platform.
