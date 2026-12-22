@@ -71,7 +71,7 @@ glimmer_1_5:
           files: [model.ptn, dflash2.ptn, vision/vision.ptn]
           vision: vision/vision.ptn
           dflash: true
-          dflash_n_draft: 7
+          dflash_n_draft: 15
           dflash_draft: dflash2.ptn
           native_kv_storage: q4_1
     metal:
