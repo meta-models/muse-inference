@@ -50,7 +50,7 @@ glimmer_1_5:
           files: [model.pte, aoti_cuda_blob.ptd]
           dflash: true
           dflash_n_draft: 15
-          context: 876544
+          context: 1048560
         cuda-nvfp4-text-vision:
           min_sm: 120
           max_sm: 120
@@ -60,7 +60,7 @@ glimmer_1_5:
           files: [model.pte, aoti_cuda_blob.ptd, pos_embed.bin]
           dflash: true
           dflash_n_draft: 15
-          context: 876544
+          context: 1048560
     # DGX Spark (GB10, SM121) runs Linux on aarch64 and pulls the same NVFP4 exports: merged
     # (ExecuTorch's backends/cuda/merge_ptes.py), each carries an aarch64 SM121 library beside
     # the x86-64 SM120 one, sharing the weights; the runtime loads the library for the GPU's SM.
@@ -77,7 +77,7 @@ glimmer_1_5:
           files: [model.pte, aoti_cuda_blob.ptd]
           dflash: true
           dflash_n_draft: 15
-          context: 876544
+          context: 1048560
         cuda-nvfp4-text-vision:
           min_sm: 121
           max_sm: 121
@@ -87,7 +87,7 @@ glimmer_1_5:
           files: [model.pte, aoti_cuda_blob.ptd, pos_embed.bin]
           dflash: true
           dflash_n_draft: 15
-          context: 876544
+          context: 1048560
     native:
       platform: linux-x86_64
       default_variant: native-int4

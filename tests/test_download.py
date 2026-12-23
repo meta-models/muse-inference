@@ -1231,7 +1231,7 @@ def test_cuda_glimmer_recommends_pulls_and_serves_the_device_variant(hub, publis
     assert model == hub.snapshot / names[0]
     assert settings.model_id == "glimmer_1_5" and settings.tokenizer == "tokenizers/glimmer_1_5"
     assert settings.dflash and settings.dflash_n_draft == 15
-    assert settings.context == (876544 if expected == "nvfp4" else 1048560)
+    assert settings.context == 1048560
     options = runtime.server_options(model, settings)
     assert options[options.index("--data-path") + 1] == str(hub.snapshot / names[1])
 
@@ -1300,7 +1300,7 @@ def test_dgx_spark_recommends_pulls_and_serves_the_merged_nvfp4_export(hub, publ
     assert main(["serve"]) == 0
     model, settings = serve.call_args.args
     assert model == hub.snapshot / names[0]
-    assert settings.dflash and settings.dflash_n_draft == 15 and settings.context == 876544
+    assert settings.dflash and settings.dflash_n_draft == 15 and settings.context == 1048560
 
 
 @pytest.mark.parametrize("sm,mismatch", [(90, "minimum SM121"), (130, "maximum SM121")])
@@ -1486,7 +1486,7 @@ def test_metal_glimmer_pulls_and_serves_the_1_5_snapshot(hub, publish_snapshot, 
     ("metal-int4-text-vision", None, None),
     ("cuda-int4-text-vision", 80, 1048560),
     ("cuda-int4-text-vision", 120, 1048560),
-    ("cuda-nvfp4-text-vision", 120, 876544),
+    ("cuda-nvfp4-text-vision", 120, 1048560),
 ])
 def test_1_5_vision_variant_pulls_sidecars_and_serves_offline(
     hub, publish_snapshot, monkeypatch, vision_pte, variant, sm, context,

@@ -147,7 +147,7 @@ def prepare(wheelhouse: Path) -> None:
 
 
 def build(image: str, wheelhouse: Path, output: Path) -> None:
-    if platform.system() != "Linux" or MACHINE not in CUDA_ARCHITECTURES:
+    if platform.system() != "Linux" or platform.machine() not in CUDA_ARCHITECTURES:
         raise RuntimeError("The manylinux CUDA builder requires Linux x86_64 or aarch64.")
     source_id = package_source_id(ROOT, wheelhouse)
     archive = source_archive(wheelhouse, source_id)
