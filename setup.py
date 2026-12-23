@@ -104,8 +104,8 @@ class PlatformWheel(bdist_wheel):
         self.root_is_pure = False
 
     def get_tag(self):
-        if platform.system() == "Linux" and platform.machine() == "x86_64":
-            return "py3", "none", "linux_x86_64"
+        if platform.system() == "Linux":
+            return "py3", "none", f"linux_{platform.machine()}"
         # pip uses major-only compatibility tags for macOS 11+.
         major = metadata["tool"]["muse-inference"]["macos-deployment-target"].split(".")[0]
         return "py3", "none", f"macosx_{major}_0_arm64"

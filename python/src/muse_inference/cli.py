@@ -59,8 +59,9 @@ Run muse-inference pull --help or muse-inference serve --help for options.""",
         "pull", help="Download or select a model", allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Select the model for the next serve. Complete downloads are reused offline.\n"
-        "Glimmer 1.5 uses NVFP4 on SM120 and INT4 on SM80 through SM119. On SM121 or newer,\n"
-        "pass --variant cuda-int4-text. ROCm uses native INT4 with vision and DFlash2.\n"
+        "Glimmer 1.5 uses NVFP4 on SM120 and INT4 on SM80 through SM119. On SM121 or newer x86-64\n"
+        "GPUs, pass --variant cuda-int4-text. DGX Spark (Linux aarch64, SM121) uses NVFP4.\n"
+        "ROCm uses native INT4 with vision and DFlash2.\n"
         "A running server keeps its current model until restarted.",
         epilog="""Examples:
   muse-inference pull --list

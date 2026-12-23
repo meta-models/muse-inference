@@ -1,0 +1,35 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# SPDX-License-Identifier: Apache-2.0
+
+# The Linux aarch64 CUDA wheel (DGX Spark, GH200, GB200/GB300), built and tested on a self-hosted
+# linux-aarch64-cuda-13_2 runner. Coordinated releases add it once the platform is listed in
+# .github/release-platforms.json.
+name: Build Linux aarch64 CUDA wheel
+on:
+  workflow_dispatch:
+    inputs:
+      cuda-hardware-label:
+        description: Optional extra GPU label (e.g. GB10)
+        type: string
+        required: false
+      model-path:
+        description: Absolute CUDA export directory on the Linux aarch64 runner host
+        type: string
+        required: true
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+concurrency:
+  group: wheel-linux-aarch64-cuda-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  linux:
+    uses: ./.github/workflows/linux_wheel.yml
+    with:
+      coordinated: false
+      hardware-label: ${{ inputs.cuda-hardware-label }}
+      model-path: ${{ inputs.model-path }}
+      platform: linux-aarch64-cuda-13_2
+      wheel-platform: manylinux_2_34_aarch64
+      cuda-architectures: 9.0 10.0 11.0 12.1+PTX

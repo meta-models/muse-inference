@@ -265,13 +265,16 @@ def helion_cache_kernel_sources(executorch: Path) -> str:
 
 def main(*, editable: bool = False) -> None:
     target = (platform.system(), platform.machine())
-    if target not in {("Darwin", "arm64"), ("Linux", "x86_64")}:
+    if target not in {("Darwin", "arm64"), ("Linux", "x86_64"), ("Linux", "aarch64")}:
         raise RuntimeError(
-            "Source installation supports Apple silicon macOS or Linux x86_64 with CUDA or ROCm."
+            "Source installation supports Apple silicon macOS, Linux x86_64 with CUDA or ROCm, "
+            "or Linux aarch64 (such as DGX Spark) with CUDA."
         )
     backend = os.environ.get("MUSE_INFERENCE_NATIVE_BACKEND", "cuda")
     if target[0] == "Linux" and backend not in {"cuda", "rocm"}:
         raise RuntimeError(f"MUSE_INFERENCE_NATIVE_BACKEND must be cuda or rocm, not {backend!r}")
+    if target == ("Linux", "aarch64") and backend != "cuda":
+        raise RuntimeError("Linux aarch64 source installation supports the CUDA backend only")
     if target[0] == "Linux" and backend == "rocm" and os.environ.get("MUSE_INFERENCE_NATIVE_PAYLOAD"):
         package_rocm(editable=editable)
         return

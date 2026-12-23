@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -19,7 +20,10 @@ SYSTEM_LIBRARIES = {
     "libpthread.so.0",
     "librt.so.1",
     "ld-linux-x86-64.so.2",
+    "ld-linux-aarch64.so.1",
 }
+# readelf's Machine field for each supported Linux host.
+ELF_MACHINES = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}
 # The NVIDIA driver provides libcuda; only a CUDA wheel may load it from the system.
 CUDA_DRIVER_LIBRARIES = frozenset({"libcuda.so.1"})
 # The ROCm runtime comes from the system or AMD's runtime wheels and is never bundled.
@@ -173,19 +177,26 @@ def cpu_variant(binary: Path) -> bool:
 
 
 def check_elf(
-    binary: Path, *, bundled: bool = False, system: set[str] | frozenset[str] = frozenset()
+    binary: Path,
+    *,
+    bundled: bool = False,
+    system: set[str] | frozenset[str] = frozenset(),
+    machine: str | None = None,
 ) -> None:
+    """``machine`` (default: this host's) is the architecture the binary must target."""
+    machine = machine or platform.machine()
     header = readelf("-h", str(binary))
-    if "Advanced Micro Devices X86-64" not in header or "ELF64" not in header:
-        raise ValueError(f"Expected an x86_64 ELF binary: {binary}")
-    notes = "" if cpu_variant(binary) else readelf("--notes", str(binary))
-    isa = re.findall(r"x86 ISA needed: ([^\n]+)", notes)
-    if any(re.search(r"x86-64-v[3-9]", value) for value in isa):
-        raise ValueError(f"Native payload exceeds the x86-64-v2 CPU baseline: {binary}")
-    # Older readelf versions print GNU_PROPERTY_X86_ISA_1_NEEDED as raw bytes.
-    for value in re.findall(r"type 0xc0008002 data: ([0-9a-fA-F ]+)", notes):
-        if int.from_bytes(bytes.fromhex(value), "little") & ~3:
+    if ELF_MACHINES.get(machine) not in header or "ELF64" not in header:
+        raise ValueError(f"Expected an {machine} ELF binary: {binary}")
+    if machine == "x86_64":
+        notes = "" if cpu_variant(binary) else readelf("--notes", str(binary))
+        isa = re.findall(r"x86 ISA needed: ([^\n]+)", notes)
+        if any(re.search(r"x86-64-v[3-9]", value) for value in isa):
             raise ValueError(f"Native payload exceeds the x86-64-v2 CPU baseline: {binary}")
+        # Older readelf versions print GNU_PROPERTY_X86_ISA_1_NEEDED as raw bytes.
+        for value in re.findall(r"type 0xc0008002 data: ([0-9a-fA-F ]+)", notes):
+            if int.from_bytes(bytes.fromhex(value), "little") & ~3:
+                raise ValueError(f"Native payload exceeds the x86-64-v2 CPU baseline: {binary}")
     libraries = dependencies(binary, isolated=bundled, system=system)
     if bundled:
         for name, path in libraries.items():
