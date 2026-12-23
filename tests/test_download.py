@@ -1391,6 +1391,40 @@ def test_named_cuda_removal_requires_variant_when_ambiguous(cuda_cache, cached_e
     assert download.default_model() == previous
 
 
+@pytest.mark.parametrize("sm", [100, 103])
+def test_aarch64_local_cuda_export_without_a_matching_download(hub, monkeypatch, capsys, text_pte, tmp_path, sm):
+    monkeypatch.setattr(download.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(download.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(download, "installed_backend", lambda: "cuda")
+    probe = Mock(return_value=sm)
+    monkeypatch.setattr(download, "cuda_sm", probe)
+    assert main(["pull", "glimmer", "--list"]) == 0
+    assert "[recommended]" not in capsys.readouterr().out
+    download.snapshot_download.reset_mock()  # Listing can inspect the local cache.
+    assert main(["pull", "glimmer"]) == 1
+
+    # Catalog bounds apply to downloads, not to a locally exported program.
+    probe.side_effect = AssertionError("local serving must not select a download")
+    model = tmp_path / "model.pte"
+    model.write_bytes(text_pte)
+    data = tmp_path / "aoti_cuda_blob.ptd"
+    data.touch()
+    serve = Mock()
+    monkeypatch.setattr(runtime, "serve", serve)
+    assert main(["serve", "--model", str(model), "--dflash", "--dflash-n-draft", "15", "--context", "876544"]) == 0
+    path, settings = serve.call_args.args
+    assert path == model and settings.model_id == "glimmer_1_5"
+    options = runtime.server_options(path, settings)
+    assert options[options.index("--backend") + 1] == "cuda"
+    assert options[options.index("--data-path") + 1] == str(data)
+    assert options[options.index("--max-context") + 1] == "876544"
+    assert "--dflash" in options and options[options.index("--dflash-n-draft") + 1] == "15"
+    assert not hub.state.exists()
+    download.snapshot_download.assert_not_called()
+    hub.api.model_info.assert_not_called()
+    hub.fetch.assert_not_called()
+
+
 def test_cuda_sm_uses_driver_device_zero_and_tolerates_unavailable_cuda(monkeypatch):
     import ctypes
 
