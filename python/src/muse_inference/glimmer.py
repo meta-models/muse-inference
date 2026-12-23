@@ -158,7 +158,9 @@ def launcher_help() -> str:
 
 # Backends whose wheel builds the worker with ExecuTorch's native backend. Every launcher
 # lists native, so only the wheel's provenance says what its worker can load.
-NATIVE_BACKENDS = ("rocm",)
+# CUDA is the native backend of source/custom builds that bundle the ggml worker;
+# released wheels still ship only the ROCm native backend.
+NATIVE_BACKENDS = ("rocm", "cuda")
 
 
 def native_serving_supported() -> bool:
