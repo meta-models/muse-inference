@@ -24,6 +24,23 @@ REWRITES = {
 }
 
 
+def cuda_toolkit_license(toolkit: Path) -> str:
+    # NVIDIA Conda packages share the prefix's LICENSE with unrelated packages.
+    path = toolkit / "EULA.txt"
+    if not path.exists() and (toolkit / "conda-meta").is_dir():
+        path = toolkit / "LICENSE"
+    if not path.is_file():
+        raise ValueError(f"Missing CUDA redistribution license: {path}")
+    text = path.read_text(encoding="utf-8")
+    if (
+        "CUDA Toolkit End User License Agreement" not in text
+        or "CUDA Toolkit Supplement to Software License Agreement" not in text
+        or "libcudart.so" not in text
+    ):
+        raise ValueError(f"Not a CUDA Toolkit EULA: {path}")
+    return text
+
+
 def gcc_runtime_notices(openmp: bool, share: Path = Path("/usr/share")) -> list[str]:
     components = "libstdc++, libgcc" + (", libgomp" if openmp else "")
     # GCC's runtime libraries share GPLv3 with the GCC Runtime Library Exception.
@@ -264,10 +281,7 @@ def _stage(
             notices.append(f"--- {relative}/{path.name} ---\n\n{text}\n")
     if cuda:
         toolkit = Path(shutil.which("nvcc")).resolve().parents[1]
-        eula = toolkit / "EULA.txt"
-        if not eula.is_file():
-            raise ValueError(f"Missing CUDA redistribution license: {eula}")
-        notices.append(f"--- CUDA Toolkit EULA ---\n\n{eula.read_text()}\n")
+        notices.append(f"--- CUDA Toolkit EULA ---\n\n{cuda_toolkit_license(toolkit)}\n")
         notices.extend(gcc_runtime_notices((native / "libgomp.so.1").is_file()))
         if ffmpeg_prefix is not None:
             shutil.copy2(ffmpeg_prefix / ffmpeg["ARCHIVE"], native)
