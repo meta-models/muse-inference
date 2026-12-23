@@ -134,7 +134,8 @@ def _stage(
     acquisition = runpy.run_path(str(ROOT / "packaging/source.py"))
     linux = platform.system() == "Linux"
     rocm = linux and os.environ.get("MUSE_INFERENCE_NATIVE_BACKEND") == "rocm"
-    cuda = linux and not rocm
+    intel = linux and os.environ.get("MUSE_INFERENCE_NATIVE_BACKEND") == "intel"
+    cuda = linux and not (rocm or intel)
     if rocm:
         metadata = rocm_provenance(worker_dir)
         revision = metadata["revision"]
@@ -155,6 +156,8 @@ def _stage(
             if local_changes:
                 metadata["local_changes"] = local_changes
     worker = worker_dir / "muse_glimmer_batching_worker"
+    if intel:
+        metadata.update(backend="intel", ggml_backend_dl=True, gpu_backend="vulkan")
     if cuda:
         metadata["backend"] = "cuda"
         metadata["cuda_version"] = "13.2"
@@ -216,15 +219,20 @@ def _stage(
     (vendor / "provenance.json").write_text(json.dumps(metadata, indent=2) + "\n")
     native = package / "_native"
     native.mkdir()
-    if rocm:
+    if linux:
         bundler = runpy.run_path(str(ROOT / "packaging/linux.py"))
+    if intel:
+        backends = bundler["ggml_backend_dir"](worker_dir.parents[2])
+        modules = bundler["intel_modules"](backends)
+        bundler["check_intel_runtime"](bundler["needed"](backends / bundler["VULKAN_MODULE"]))
+        bundler["bundle"](worker, native, modules=modules, system=bundler["INTEL_SYSTEM_LIBRARIES"])
+    elif rocm:
         patterns = runpy.run_path(str(ROOT / "packaging/rocm.py"))["MODULE_PATTERNS"]
         modules = sorted({path for pattern in patterns for path in worker_dir.glob(pattern)})
         # The ROCm runtime and the GCC runtime that manylinux_2_34 provides stay on the system.
         system = bundler["rocm_runtime_libraries"](metadata["rocm_version"]) | bundler["CXX_RUNTIME_LIBRARIES"]
         bundler["bundle"](worker, native, modules=modules, system=system)
     elif cuda:
-        bundler = runpy.run_path(str(ROOT / "packaging/linux.py"))
         bundler["bundle"](worker, native)
     else:
         for path in artifacts:
@@ -248,6 +256,8 @@ def _stage(
         stb = stb_directory(build)
         fmt = build / "executorch/backends/mlx/mlx/_deps/fmt-src"
         fetched = [stb] if linux else [stb, fmt]
+        if intel:
+            license_roots.append("extension/llm/tokenizers/third-party/json")
     for directory in [*(source / relative for relative in license_roots), *fetched]:
         relative = (
             str(directory.relative_to(source))

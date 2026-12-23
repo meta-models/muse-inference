@@ -257,8 +257,8 @@ def test_only_required_dependencies_are_initialized(acquisition, monkeypatch, tm
     assert (snapshot / "deps/needed/new.cpp").read_text() == "// new source\n"
 
 
-@pytest.mark.parametrize("backend", ["rocm", "cuda"])
-def test_the_rocm_build_initializes_the_native_engine_sources(acquisition, monkeypatch, tmp_path, backend):
+@pytest.mark.parametrize("backend", ["rocm", "intel", "cuda"])
+def test_build_initializes_native_engine_sources_when_needed(acquisition, monkeypatch, tmp_path, backend):
     module, origin, _ = acquisition
     monkeypatch.setattr(module.platform, "system", lambda: "Linux")
     monkeypatch.setattr(module, "CUDA_SUBMODULES", [])
@@ -277,7 +277,41 @@ def test_the_rocm_build_initializes_the_native_engine_sources(acquisition, monke
     git(module.ROOT, "add", module.SUBMODULE)
     assert module.source_checkout() == source
     initialized = (source / "backends/native/third-party/llama.cpp/CMakeLists.txt").is_file()
-    assert initialized is (backend == "rocm")
+    assert initialized is (backend in {"rocm", "intel"})
+
+
+def test_editable_cache_key_tracks_staged_dependency_revisions(acquisition, monkeypatch, tmp_path):
+    module, origin, _ = acquisition
+    monkeypatch.setattr(module, "MLX_SUBMODULES", ["deps/ggml"])
+    dependency = tmp_path / "ggml"
+    dependency.mkdir()
+    git(dependency, "init", "-q")
+    (dependency / "kernel.cpp").write_text("base\n")
+    commit(dependency)
+    git(origin, "submodule", "add", str(dependency), "deps/ggml")
+    pin = commit(origin)
+    source = module.ROOT / module.SUBMODULE
+    git(module.ROOT, "submodule", "update", "--init", "--", module.SUBMODULE)
+    git(source, "fetch", "origin")
+    git(source, "checkout", "-q", "--detach", pin)
+    git(module.ROOT, "add", module.SUBMODULE)
+    assert module.source_checkout() == source
+    assert module.local_source_hash(source) == ""
+
+    child = source / "deps/ggml"
+    fingerprints = set()
+    for version in ("upstream", "candidate"):
+        (child / "kernel.cpp").write_text(version + "\n")
+        commit(child)
+        with pytest.raises(RuntimeError, match="pinned revisions"):
+            module.source_checkout(editable=True)
+        git(source, "add", "deps/ggml")
+        assert module.source_checkout(editable=True) == source
+        with pytest.raises(RuntimeError, match="clean"):
+            module.source_checkout()
+        fingerprints.add(module.local_source_hash(source))
+    assert "" not in fingerprints
+    assert len(fingerprints) == 2
 
 
 def test_the_source_archive_carries_the_rocm_builds_native_engine_sources(acquisition, tmp_path):

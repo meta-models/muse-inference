@@ -32,7 +32,7 @@ MLX_SUBMODULES = [
 ]
 
 CUDA_SUBMODULES = [path for path in MLX_SUBMODULES if path != "backends/mlx/third-party/mlx"]
-# The ROCm build compiles ExecuTorch's native ggml engine, whose CMake needs ggml's sources.
+# ROCm and Intel builds compile ExecuTorch's native ggml engine, whose CMake needs ggml's sources.
 NATIVE_SUBMODULES = ["backends/native/third-party/llama.cpp"]
 # What released metadata records as the ExecuTorch source when the submodule is fetched over SSH, as a
 # private fork is: the public project it is based on, marked as patched, since the pinned revision is a
@@ -53,7 +53,7 @@ def required_submodules(*, all_backends: bool = False) -> list[str]:
         return [*MLX_SUBMODULES, *NATIVE_SUBMODULES]
     if platform.system() != "Linux":
         return MLX_SUBMODULES
-    if os.environ.get("MUSE_INFERENCE_NATIVE_BACKEND") == "rocm":
+    if os.environ.get("MUSE_INFERENCE_NATIVE_BACKEND") in {"rocm", "intel"}:
         return [*CUDA_SUBMODULES, *NATIVE_SUBMODULES]
     return CUDA_SUBMODULES
 
@@ -182,7 +182,7 @@ def local_source_hash(source: Path) -> str:
         changed.update(
             repository / name
             for name in git(
-                repository, "diff", "HEAD", "--name-only", "--ignore-submodules=all", "-z"
+                repository, "diff", "HEAD", "--name-only", "--ignore-submodules=dirty", "-z"
             ).split("\0")
             if name
         )
@@ -191,6 +191,9 @@ def local_source_hash(source: Path) -> str:
         digest.update(str(path.relative_to(source)).encode() + b"\0")
         if path.is_symlink():
             digest.update(b"link\0" + os.fsencode(os.readlink(path)))
+        elif (path / ".git").exists():
+            # A staged gitlink can select a new, otherwise clean dependency.
+            digest.update(b"gitlink\0" + git(path, "rev-parse", "HEAD").strip().encode())
         elif path.is_file():
             digest.update(str(path.stat().st_mode).encode() + b"\0")
             with path.open("rb") as handle:
