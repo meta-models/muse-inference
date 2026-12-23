@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import os
 import platform
@@ -39,7 +40,10 @@ def gcc_runtime_notices(openmp: bool, share: Path = Path("/usr/share")) -> list[
         debian_notice = share / "doc/libgomp1/copyright"
         if debian_notice.is_file():
             files.append(debian_notice)
-    return [f"--- GNU runtime ({components})/{path.name} ---\n\n{path.read_text()}\n" for path in files]
+    return [
+        f"--- GNU runtime ({components})/{path.name} ---\n\n{path.read_text(encoding='utf-8')}\n"
+        for path in files
+    ]
 
 
 def _inject_serving_factories(source: str) -> str:
@@ -72,13 +76,21 @@ def stb_directory(build: Path) -> Path:
     stb = Path(os.environ.get("MUSE_INFERENCE_STB_INCLUDE_DIR", build / "_deps/stb-src"))
     cache = build / "CMakeCache.txt"
     if "MUSE_INFERENCE_STB_INCLUDE_DIR" not in os.environ and cache.is_file():
-        for line in cache.read_text().splitlines():
+        for line in cache.read_text(encoding="utf-8").splitlines():
             if line.startswith("MUSE_GLIMMER_STB_INCLUDE_DIR:"):
                 value = line.split("=", 1)[1]
                 if value:
                     stb = Path(value)
                 break
     return stb
+
+
+def _beta_fixes():
+    """Load the beta fixes for the staged serving sources as their own module."""
+    spec = importlib.util.spec_from_file_location("beta_fixes", ROOT / "packaging/beta_fixes.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def stage(
@@ -102,7 +114,7 @@ def rocm_provenance(payload: Path) -> dict:
     manifest = payload / "payload.json"
     if not manifest.is_file():
         raise ValueError(f"ROCm payload has no payload.json: {payload}")
-    recorded = json.loads(manifest.read_text())
+    recorded = json.loads(manifest.read_text(encoding="utf-8"))
     if not (
         isinstance(recorded.get("repository"), str)
         and re.fullmatch(r"[0-9a-f]{40}", str(recorded.get("revision")))
@@ -177,10 +189,11 @@ def _stage(
                 raise ValueError(
                     f"Worker depends on an unbundled library: {dependency}. Build a self-contained worker first."
                 )
+    beta_fixes, applied_fixes = _beta_fixes(), set()
     vendor = package / "_vendor"
     vendor.mkdir(parents=True)
     (vendor / "__init__.py").write_text(
-        '"""Generated from the pinned ExecuTorch source; do not edit here."""\n'
+        '"""Generated from the pinned ExecuTorch source; do not edit here."""\n', encoding="utf-8"
     )
     for original, destination in [
         ("examples/llm_server/python", "llm_server"),
@@ -192,7 +205,9 @@ def _stage(
                 continue
             output = vendor / destination / relative
             output.parent.mkdir(parents=True, exist_ok=True)
-            text = path.read_text()
+            text = beta_fixes.apply(
+                destination, relative, path.read_text(encoding="utf-8"), applied_fixes
+            )
             for old, new in REWRITES.items():
                 text = text.replace(old, new)
             if destination == "glimmer" and relative == Path("serve_batching.py"):
@@ -211,9 +226,13 @@ def _stage(
                         name == "executorch" or name.startswith("executorch.") for name in names
                     ):
                         raise ValueError(f"Unpackaged upstream dependency in {path}")
-            output.write_text(text)
+            output.write_text(text, encoding="utf-8")
     shutil.copy2(source / "LICENSE", vendor / "LICENSE")
-    (vendor / "provenance.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    if applied_fixes:
+        metadata["beta_fixes"] = sorted(applied_fixes)
+    (vendor / "provenance.json").write_text(
+        json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
+    )
     native = package / "_native"
     native.mkdir()
     if rocm:
@@ -258,7 +277,7 @@ def _stage(
         if not paths:
             raise ValueError(f"Missing native dependency license: {directory}")
         for path in paths:
-            text = path.read_text()
+            text = path.read_text(encoding="utf-8")
             if not text.strip():
                 raise ValueError(f"Empty native dependency license: {path}")
             notices.append(f"--- {relative}/{path.name} ---\n\n{text}\n")
@@ -267,10 +286,10 @@ def _stage(
         eula = toolkit / "EULA.txt"
         if not eula.is_file():
             raise ValueError(f"Missing CUDA redistribution license: {eula}")
-        notices.append(f"--- CUDA Toolkit EULA ---\n\n{eula.read_text()}\n")
+        notices.append(f"--- CUDA Toolkit EULA ---\n\n{eula.read_text(encoding='utf-8')}\n")
         notices.extend(gcc_runtime_notices((native / "libgomp.so.1").is_file()))
         if ffmpeg_prefix is not None:
             shutil.copy2(ffmpeg_prefix / ffmpeg["ARCHIVE"], native)
             notices.extend(ffmpeg["notices"](ffmpeg_prefix))
-    (native / "THIRD_PARTY_NOTICES").write_text("\n".join(notices))
+    (native / "THIRD_PARTY_NOTICES").write_text("\n".join(notices), encoding="utf-8")
     return revision
