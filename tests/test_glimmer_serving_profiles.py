@@ -60,8 +60,8 @@ for line in sys.stdin:
         model.touch()
         model.with_name("aoti_cuda_blob.ptd").touch()  # Real CLI path validation on Linux.
 
-        def build(tokenizer):
-            settings = load_settings({"tokenizer": str(tokenizer), "worker": worker.name})
+        def build(tokenizer, **overrides):
+            settings = load_settings({"tokenizer": str(tokenizer), "worker": worker.name, **overrides})
             return TestClient(
                 glimmer.build_app(model, settings, api_dialect="openai", evict_idle_sessions=False)
             )
@@ -100,6 +100,24 @@ def test_bundled_1_0_preserves_serving_template_and_efforts(app_for):
         assert strengths(prompt) == ["high"]
         assert strengths(worker_prompt(client, reasoning={"effort": "low"})) == ["low"]
         assert post(client, reasoning_effort="xhigh").status_code == 400
+
+
+def test_server_effort_only_fills_missing_controls(app_for, current):
+    with app_for(CURRENT, default_reasoning_effort="low") as client:
+        assert strengths(worker_prompt(client)) == ["8"]
+        assert strengths(worker_prompt(client, reasoning_effort="xhigh")) == ["512"]
+        assert strengths(worker_prompt(client, reasoning={"effort": "high"})) == ["256"]
+        for key in ("reasoning_effort", "reasoning_strength"):
+            assert strengths(worker_prompt(client, chat_template_kwargs={key: "medium"})) == ["32"]
+        assert post(client, reasoning_effort="low", reasoning={"effort": "high"}).status_code == 400
+        assert strengths(worker_prompt(current)) == ["512"]
+
+
+def test_legacy_server_effort(app_for):
+    with app_for(LEGACY, default_reasoning_effort="low") as client:
+        assert strengths(worker_prompt(client)) == ["low"]
+    with pytest.raises(ValueError, match="xhigh"):
+        app_for(LEGACY, default_reasoning_effort="xhigh")
 
 
 def test_bundled_1_5_default(current):

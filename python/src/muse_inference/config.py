@@ -24,6 +24,7 @@ class Settings(BaseModel):
     worker: str = Field(pattern=r"^[a-zA-Z0-9_-]+$")
     tool_parser: str
     reasoning_efforts: list[ReasoningEffort]
+    default_reasoning_effort: ReasoningEffort | None = None
     host: str
     port: int = Field(ge=1, le=65535)
     context: int = Field(gt=1)

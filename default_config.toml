@@ -26,6 +26,10 @@ tool_parser = "atem"
 # tokenizer also offers xhigh. Explicit settings override the catalog.
 reasoning_efforts = ["low", "medium", "high"]
 
+# Fallback only when a request supplies no reasoning effort. Leave unset to
+# keep the template default. The bundled Glimmer 1.0 template excludes xhigh.
+# default_reasoning_effort = "low"
+
 # Listening address and port. 127.0.0.1 accepts local connections only.
 host = "127.0.0.1"
 port = 8000

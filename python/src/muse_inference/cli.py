@@ -15,6 +15,7 @@ from .resources import resource_path
 CLIENTS = ("muse", "pi", "omp", "hermes", "opencode", "open-webui")
 #: Settings a running server does not advertise: script mode reuses one only when none is set.
 UNADVERTISED_SETTINGS = frozenset({
+    "default_reasoning_effort",
     "tokenizer", "kv_storage", "helion_kernels", "helion_attention", "device_optimized_linears", "native_device",
     "native_dflash_on_cpu", "dflash_draft", "native_dflash_stats", "native_dflash_max_verify_rows",
     "native_cpu_threads", "native_kv_storage", "native_vision_ptn", "default_max_tokens",
@@ -136,6 +137,10 @@ by the client on each request.""",
         "--launch",
         choices=CLIENTS,
         help="Launch a client using the local server",
+    )
+    command.add_argument(
+        "--default-reasoning-effort", choices=("low", "medium", "high", "xhigh"),
+        help="Reasoning effort when the request omits it (default: use the chat template)",
     )
     command.add_argument("--host", help=f"Listening address (default: {default_value('host')})")
     command.add_argument("--port", type=int, help=f"Listening port (default: {default_value('port')})")

@@ -8,6 +8,25 @@ from ._vendor.glimmer.serve import MuseGlimmerServingChat
 from ._vendor.llm_server.errors import APIError
 
 
+def with_default_effort(chat_class, default):
+    """Keep the fallback local to this server and use the normal request validation."""
+    if default is None:
+        return chat_class
+
+    class ConfiguredChat(chat_class):
+        def _normalize_reasoning(self, req):
+            kwargs = req.chat_template_kwargs or {}
+            controls = (
+                req.reasoning_effort, (req.reasoning or {}).get("effort"),
+                kwargs.get("reasoning_effort"), kwargs.get("reasoning_strength"),
+            )
+            if all(value is None for value in controls):
+                req = req.model_copy(update={"reasoning_effort": default})
+            return super()._normalize_reasoning(req)
+
+    return ConfiguredChat
+
+
 class SelectedTemplate(MuseGlimmerChatTemplate):
     def __init__(self, tokenizer_dir, **kwargs):
         # Explicit None selects the tokenizer's Jinja instead of the legacy default.

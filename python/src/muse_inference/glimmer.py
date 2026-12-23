@@ -684,10 +684,21 @@ def build_app(model: Path, settings: Settings, *, api_dialect: str, evict_idle_s
     args = serving._parse_args(options)
     # The released 1.0 server used ExecuTorch's patched template (not the HF file).
     # Keep that exact renderer and normalization only for the bundled 1.0 directory.
+    effort = settings.default_reasoning_effort
     if Path(args.hf_tokenizer).resolve() == resource_path("tokenizers/glimmer_1_0").resolve():
-        return serving.build_app_from_args(args, worker_env=worker_env)
-    from ._glimmer_chat import SelectedTemplate, SelectedTemplateChat
+        if effort is None:
+            return serving.build_app_from_args(args, worker_env=worker_env)
+        if effort == "xhigh":
+            raise ValueError("Glimmer 1.0 does not support default_reasoning_effort=xhigh")
+        from ._glimmer_chat import with_default_effort
+        from ._vendor.glimmer.serve import MuseGlimmerServingChat
+
+        return serving.build_app_from_args(
+            args, chat_factory=with_default_effort(MuseGlimmerServingChat, effort), worker_env=worker_env
+        )
+    from ._glimmer_chat import SelectedTemplate, SelectedTemplateChat, with_default_effort
 
     return serving.build_app_from_args(
-        args, template_factory=SelectedTemplate, chat_factory=SelectedTemplateChat, worker_env=worker_env
+        args, template_factory=SelectedTemplate,
+        chat_factory=with_default_effort(SelectedTemplateChat, effort), worker_env=worker_env
     )
