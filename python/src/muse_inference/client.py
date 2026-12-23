@@ -138,9 +138,11 @@ class Client:
         completion = response.json()
         if self.timings:
             fields = []
-            if TIMINGS_HEADER in response.headers:
+            # Timing metadata is optional: a bad header must not hide a valid completion.
+            try:
                 timings = json.loads(response.headers[TIMINGS_HEADER])
-                completion["timings"] = timings
+                if not isinstance(timings, dict):
+                    raise ValueError("Expected a timing object")
                 for key, label, unit in (
                     ("ttft_ms", "TTFT", "ms"),
                     ("prefill_tok_s", "prefill", "tok/s"),
@@ -148,7 +150,9 @@ class Client:
                 ):
                     value = timings.get(key)
                     fields.append(f"{label} {value:.1f} {unit}" if value is not None else f"{label} n/a")
+            except (KeyError, ValueError, TypeError, OverflowError):
+                fields = ["server timings unavailable"]
             else:
-                fields.append("server timings unavailable")
+                completion["timings"] = timings
             print(" | ".join(fields), file=sys.stderr)
         return completion
