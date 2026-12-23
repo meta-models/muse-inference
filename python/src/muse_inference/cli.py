@@ -17,7 +17,7 @@ CLIENTS = ("muse", "pi", "omp", "hermes", "opencode", "open-webui")
 UNADVERTISED_SETTINGS = frozenset({
     "tokenizer", "kv_storage", "helion_kernels", "helion_attention", "device_optimized_linears", "native_device",
     "native_dflash_on_cpu", "dflash_draft", "native_dflash_stats", "native_dflash_max_verify_rows",
-    "native_cpu_threads", "native_kv_storage", "native_vision_ptn", "default_max_tokens",
+    "native_cpu_threads", "native_kv_storage", "native_vision_ptn", "default_max_tokens", "max_queued_requests",
 })
 
 
@@ -145,6 +145,10 @@ by the client on each request.""",
         type=int,
         help="Reply limit for requests that set no max_tokens, lowered to the room left in the context; "
         f"0 turns it off (default: {default_value('default_max_tokens')})",
+    )
+    command.add_argument(
+        "--max-queued-requests", type=int,
+        help="Waiting HTTP chat requests in addition to active requests (default: concurrency; 0 disables waiting)",
     )
     command.add_argument("--concurrency", type=int, help=f"Concurrent sessions; higher values use more memory (default: {default_value('concurrency')})")
     command.add_argument("--prefix-cache-entries", type=int, help=f"Cached prompt prefixes; 0 disables caching (default: {default_value('prefix_cache_entries')})")

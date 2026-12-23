@@ -336,6 +336,8 @@ def server_options(model: Path, settings: Settings) -> list[str]:
     ]
     if settings.prefix_cache_entries > 0 and settings.prefix_checkpoint_prompt_end == "every":
         options.extend(["--prefix-checkpoint-prompt-end", "every"])
+    if settings.max_queued_requests is not None:
+        options.extend(["--max-queued-requests", str(settings.max_queued_requests)])
     options.extend(default_max_tokens_options(settings))
     if native:
         # The .ptn holds every weight; a DFlash draft and a vision package are packages of their own.

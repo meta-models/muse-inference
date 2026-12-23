@@ -41,6 +41,10 @@ default_max_tokens = 16384
 # Concurrent sessions/requests. Higher values use more memory.
 concurrency = 4
 
+# Additional HTTP chat requests allowed to wait when all sessions are busy.
+# Defaults to concurrency. Set to 0 to reject excess requests immediately (HTTP 429).
+# max_queued_requests = 16
+
 # Reusable prompt-prefix snapshots; 0 disables caching.
 # On a GPU, greedy output can vary with the cache's state at near-ties, for text and
 # image prompts alike; set 0 (--prefix-cache-entries 0) for bit-reproducible runs.

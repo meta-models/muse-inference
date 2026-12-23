@@ -221,6 +221,31 @@ def test_serve_tokenizer_flag_overrides_config_for_worker_and_formatter(tmp_path
     assert options[options.index("--tokenizer-path") + 1] == str(resource_path(value) / "tokenizer.json")
 
 
+@pytest.mark.parametrize("value", [None, 0, 64])
+def test_waiting_limit_is_independent_of_concurrency(tmp_path, monkeypatch, value):
+    from muse_inference import runtime
+
+    model = tmp_path / "model.pte"
+    model.touch()
+    model.with_name("aoti_cuda_blob.ptd").touch()
+    config = tmp_path / "serve.toml"
+    config.write_text("concurrency = 2\n" + ("" if value is None else f"max_queued_requests = {value}\n"))
+    serve = Mock()
+    monkeypatch.setattr(runtime, "serve", serve)
+    args = ["serve", "--model", str(model), "--config", str(config)]
+    assert main(args) == 0
+    options = runtime.server_options(*serve.call_args.args)
+    assert options[options.index("--max-inflight-requests") + 1] == "2"
+    if value is None:
+        assert "--max-queued-requests" not in options
+    else:
+        assert options[options.index("--max-queued-requests") + 1] == str(value)
+
+    assert main([*args, "--max-queued-requests", "7"]) == 0
+    options = runtime.server_options(*serve.call_args.args)
+    assert options[options.index("--max-queued-requests") + 1] == "7"
+
+
 def test_tokenizer_override_with_selected_model_starts_own_script_server(tmp_path, monkeypatch):
     from muse_inference import download, launch
     from muse_inference.resources import resource_path
@@ -398,6 +423,7 @@ def test_no_dflash_overrides_enabled_config(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("setting", [
+    "max_queued_requests = -1", "max_queued_requests = 2147483648",
     "port = 0", "concurrency = -1", "unknown = 1", "backends = 1",
     "[backends.cdua]\ncontext = 4096", "[backends.cuda]\nunknown = 1",
     "[backends.native]\nunknown = 1", "[backends.native]\ndevice = \"tpu\"", "[backends.native]\nkv_cache = \"q8\"",
