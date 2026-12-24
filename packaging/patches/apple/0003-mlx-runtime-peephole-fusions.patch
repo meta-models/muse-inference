@@ -1,0 +1,881 @@
+# mlx: add runtime peephole fusions for BF16 SwiGLU, RMSNorm, o-gate, and RoPE
+#
+# Add opt-out runtime peephole fusions (ET_MLX_ENABLE_PEEPHOLE_FUSIONS=0
+# disables all four) in MLXFusedOps.h and MLXInterpreter.h:
+# - 6-op FP32 SwiGLU (BF16 in/out) -> et_fused_swiglu_bf16
+# - 3-op FP32 RMSNorm (BF16 in/out, with or without weight) -> et_fused_rmsnorm_bf16_{w,now}
+# - 2-op BF16 output gate sigmoid(og) * y -> et_fused_ogate_bf16
+# - 31-op interleaved RoPE pair (T >= 2, FP32 trig/rot, bfloat2 I/O) -> et_fused_rope_pair_bf16
+#
+# All fused kernels keep FP32 accumulation/activations and round once to
+# BF16, and reference MLX-evaluated *_strides/_ndim inside Metal so lazy
+# slice and transpose views are always indexed safely at dispatch time.
+#
+diff --git a/backends/mlx/runtime/MLXFusedOps.h b/backends/mlx/runtime/MLXFusedOps.h
+new file mode 100644
+index 0000000..2d8c03f
+--- /dev/null
++++ b/backends/mlx/runtime/MLXFusedOps.h
+@@ -0,0 +1,457 @@
++/*
++ * Copyright (c) Meta Platforms, Inc. and affiliates.
++ * All rights reserved.
++ *
++ * This source code is licensed under the BSD-style license found in the
++ * LICENSE file in the root directory of this source tree.
++ */
++
++#pragma once
++
++// Runtime peephole fusions for common BF16->FP32->BF16 sequences in MLX
++// programs so existing exported models avoid redundant FP32 memory passes
++// without changing the numerical precision (accumulation and activations stay
++// in FP32 and round once to BF16).
++
++#include "MLXExecutor.h"
++
++#include <mlx/fast.h>
++#include <mlx/mlx.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <optional>
++
++namespace executorch::backends::mlx::ops::fused {
++
++using namespace ::mlx::core;
++
++inline bool enabled() {
++  static const bool on = [] {
++    const char* v = std::getenv("ET_MLX_ENABLE_PEEPHOLE_FUSIONS");
++    return v == nullptr || std::strcmp(v, "0") != 0;
++  }();
++  return on;
++}
++
++inline bool token_matrix_shape(
++    const array& a,
++    int64_t& rows,
++    int64_t& cols) {
++  if (a.dtype() != bfloat16) {
++    return false;
++  }
++  if (a.ndim() == 2) {
++    rows = a.shape(0);
++    cols = a.shape(1);
++    return rows > 0 && cols > 0 && (cols & 3) == 0;
++  }
++  if (a.ndim() == 3 && a.shape(0) == 1) {
++    rows = a.shape(1);
++    cols = a.shape(2);
++    return rows > 0 && cols > 0 && (cols & 3) == 0;
++  }
++  if (a.ndim() == 4 && a.shape(0) == 1) {
++    rows = a.shape(1);
++    cols = a.shape(2) * a.shape(3);
++    return rows > 0 && cols > 0 && (a.shape(3) & 3) == 0;
++  }
++  return false;
++}
++
++// Note: Never read a.strides() or a.buffer() on lazy (unevaluated) arrays
++// during graph construction - MLX may not have materialized slice/view strides
++// yet. Reference <name>_strides / <name>_ndim inside the Metal kernel so MLX
++// supplies the exact evaluated strides at dispatch time.
++
++inline ::mlx::core::fast::CustomKernelFunction& swiglu_kernel() {
++  static auto fn = ::mlx::core::fast::metal_kernel(
++      "et_fused_swiglu_bf16",
++      {"gate", "up"},
++      {"out"},
++      R"MSL(
++        const int64_t is4d = (gate_ndim == 4) ? 1 : 0;
++        const int64_t rows = is4d ? gate_shape[1] : gate_shape[gate_ndim - 2];
++        const int64_t cols =
++            is4d ? (gate_shape[2] * gate_shape[3]) : gate_shape[gate_ndim - 1];
++        const int64_t cols4 = cols >> 2;
++        const int64_t g_rs = is4d ? gate_strides[1] : gate_strides[gate_ndim - 2];
++        const int64_t g_cs = gate_strides[gate_ndim - 1];
++        const int64_t u_rs = is4d ? up_strides[1] : up_strides[up_ndim - 2];
++        const int64_t u_cs = up_strides[up_ndim - 1];
++        const bool flat_ok = !is4d ||
++            (gate_strides[2] == gate_shape[3] && up_strides[2] == up_shape[3]);
++        const int64_t c4 = int64_t(thread_position_in_grid.x);
++        const int64_t r = int64_t(thread_position_in_grid.y);
++        if (c4 >= cols4 || r >= rows) return;
++        const size_t out_off = size_t(r) * size_t(cols4) + size_t(c4);
++        float4 g, u;
++        if (flat_ok && g_cs == 1 && u_cs == 1 && ((g_rs | u_rs) & 3) == 0 &&
++            ((((ulong)gate | (ulong)up) & 7ul) == 0ul)) {
++          g = float4(reinterpret_cast<device const bfloat4*>(gate)[size_t(r) * size_t(g_rs >> 2) + size_t(c4)]);
++          u = float4(reinterpret_cast<device const bfloat4*>(up)[size_t(r) * size_t(u_rs >> 2) + size_t(c4)]);
++        } else {
++          const int64_t c = c4 * 4;
++          int64_t gb, ub;
++          if (is4d) {
++            const int64_t dsz = gate_shape[3];
++            const int64_t h = c / dsz;
++            const int64_t d = c - h * dsz;
++            gb = r * gate_strides[1] + h * gate_strides[2] + d * g_cs;
++            ub = r * up_strides[1] + h * up_strides[2] + d * u_cs;
++          } else {
++            gb = r * g_rs + c * g_cs;
++            ub = r * u_rs + c * u_cs;
++          }
++          g = float4(float(gate[gb]), float(gate[gb + g_cs]), float(gate[gb + 2 * g_cs]), float(gate[gb + 3 * g_cs]));
++          u = float4(float(up[ub]), float(up[ub + u_cs]), float(up[ub + 2 * u_cs]), float(up[ub + 3 * u_cs]));
++        }
++        const float4 e = metal::precise::exp(metal::abs(g));
++        const float4 y = 1.0f / (1.0f + e);
++        const float4 s = select(1.0f - y, y, g < 0.0f);
++        reinterpret_cast<device bfloat4*>(out)[out_off] = bfloat4((g * s) * u);
++      )MSL",
++      "#include <metal_stdlib>\nusing namespace metal;\n",
++      /*ensure_row_contiguous=*/false,
++      /*atomic_outputs=*/false);
++  return fn;
++}
++
++inline ::mlx::core::fast::CustomKernelFunction& ogate_kernel() {
++  static auto fn = ::mlx::core::fast::metal_kernel(
++      "et_fused_ogate_bf16",
++      {"og", "y"},
++      {"out"},
++      R"MSL(
++        const int64_t is4d = (y_ndim == 4) ? 1 : 0;
++        const int64_t rows = is4d ? y_shape[1] : y_shape[y_ndim - 2];
++        const int64_t cols = is4d ? (y_shape[2] * y_shape[3]) : y_shape[y_ndim - 1];
++        const int64_t cols4 = cols >> 2;
++        const int64_t c4 = int64_t(thread_position_in_grid.x);
++        const int64_t r = int64_t(thread_position_in_grid.y);
++        if (c4 >= cols4 || r >= rows) return;
++        const int64_t og_rs = is4d ? og_strides[1] : og_strides[og_ndim - 2];
++        const int64_t og_cs = og_strides[og_ndim - 1];
++        const int64_t y_rs = is4d ? y_strides[1] : y_strides[y_ndim - 2];
++        const int64_t y_cs = y_strides[y_ndim - 1];
++        const bool flat_ok = !is4d || (og_strides[2] == og_shape[3] && y_strides[2] == y_shape[3]);
++        const size_t out_off = size_t(r) * size_t(cols4) + size_t(c4);
++        float4 g, yv;
++        if (flat_ok && og_cs == 1 && y_cs == 1 && ((og_rs | y_rs) & 3) == 0 &&
++            ((((ulong)og | (ulong)y) & 7ul) == 0ul)) {
++          g = float4(reinterpret_cast<device const bfloat4*>(og)[size_t(r) * size_t(og_rs >> 2) + size_t(c4)]);
++          yv = float4(reinterpret_cast<device const bfloat4*>(y)[size_t(r) * size_t(y_rs >> 2) + size_t(c4)]);
++        } else {
++          const int64_t c = c4 * 4;
++          int64_t ob, yb;
++          if (is4d) {
++            const int64_t dsz = y_shape[3];
++            const int64_t h = c / dsz;
++            const int64_t d = c - h * dsz;
++            ob = r * og_strides[1] + h * og_strides[2] + d * og_cs;
++            yb = r * y_strides[1] + h * y_strides[2] + d * y_cs;
++          } else {
++            ob = r * og_rs + c * og_cs;
++            yb = r * y_rs + c * y_cs;
++          }
++          g = float4(float(og[ob]), float(og[ob + og_cs]), float(og[ob + 2 * og_cs]), float(og[ob + 3 * og_cs]));
++          yv = float4(float(y[yb]), float(y[yb + y_cs]), float(y[yb + 2 * y_cs]), float(y[yb + 3 * y_cs]));
++        }
++        const float4 e = metal::precise::exp(metal::abs(g));
++        const float4 rcp = 1.0f / (1.0f + e);
++        const float4 s = select(1.0f - rcp, rcp, g < 0.0f);
++        reinterpret_cast<device bfloat4*>(out)[out_off] = bfloat4(yv * s);
++      )MSL",
++      "#include <metal_stdlib>\nusing namespace metal;\n",
++      /*ensure_row_contiguous=*/false,
++      /*atomic_outputs=*/false);
++  return fn;
++}
++
++inline ::mlx::core::fast::CustomKernelFunction& rms_norm_w_kernel() {
++  static auto fn = ::mlx::core::fast::metal_kernel(
++      "et_fused_rmsnorm_bf16_w",
++      {"x", "w", "eps"},
++      {"out"},
++      R"MSL(
++        const int cols4 = int(x_shape[x_ndim - 1]) >> 2;
++        const int r = int(threadgroup_position_in_grid.x);
++        const int tid = int(thread_position_in_threadgroup.x);
++        const int lane = tid & 31;
++        const int sg = tid >> 5;
++        const bool aligned = (((ulong)x & 7ul) == 0ul) && (((ulong)w & 15ul) == 0ul);
++        device const bfloat4* xr = reinterpret_cast<device const bfloat4*>(x) + size_t(r) * size_t(cols4);
++        device bfloat4* orow = reinterpret_cast<device bfloat4*>(out) + size_t(r) * size_t(cols4);
++        device const float4* w4 = reinterpret_cast<device const float4*>(w);
++        const size_t rbase = size_t(r) * size_t(cols4) * 4;
++        float ss = 0.0f;
++        if (aligned) {
++          for (int c = tid; c < cols4; c += 256) {
++            float4 v = float4(xr[c]);
++            ss = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ss))));
++          }
++        } else {
++          for (int c = tid; c < cols4; c += 256) {
++            const size_t b = rbase + size_t(c) * 4;
++            float4 v = float4(float(x[b]), float(x[b + 1]), float(x[b + 2]), float(x[b + 3]));
++            ss = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ss))));
++          }
++        }
++        ss = simd_sum(ss);
++        threadgroup float partial[8];
++        if (lane == 0) partial[sg] = ss;
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (sg == 0) {
++          float total = simd_sum(lane < 8 ? partial[lane] : 0.0f);
++          if (lane == 0) partial[0] = rsqrt(total / float(cols4 * 4) + eps[0]);
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        const float inv = partial[0];
++        if (aligned) {
++          for (int c = tid; c < cols4; c += 256) {
++            float4 v = float4(xr[c]) * inv;
++            orow[c] = bfloat4(v * w4[c]);
++          }
++        } else {
++          for (int c = tid; c < cols4; c += 256) {
++            const size_t b = rbase + size_t(c) * 4;
++            const size_t wb = size_t(c) * 4;
++            float4 v = float4(float(x[b]), float(x[b + 1]), float(x[b + 2]), float(x[b + 3])) * inv;
++            float4 wv = float4(w[wb], w[wb + 1], w[wb + 2], w[wb + 3]);
++            orow[c] = bfloat4(v * wv);
++          }
++        }
++      )MSL",
++      "#include <metal_stdlib>\nusing namespace metal;\n",
++      /*ensure_row_contiguous=*/true,
++      /*atomic_outputs=*/false);
++  return fn;
++}
++
++inline ::mlx::core::fast::CustomKernelFunction& rms_norm_now_kernel() {
++  static auto fn = ::mlx::core::fast::metal_kernel(
++      "et_fused_rmsnorm_bf16_now",
++      {"x", "eps"},
++      {"out"},
++      R"MSL(
++        const int cols4 = int(x_shape[x_ndim - 1]) >> 2;
++        const int r = int(threadgroup_position_in_grid.x);
++        const int tid = int(thread_position_in_threadgroup.x);
++        const int lane = tid & 31;
++        const int sg = tid >> 5;
++        const bool aligned = ((ulong)x & 7ul) == 0ul;
++        device const bfloat4* xr = reinterpret_cast<device const bfloat4*>(x) + size_t(r) * size_t(cols4);
++        device bfloat4* orow = reinterpret_cast<device bfloat4*>(out) + size_t(r) * size_t(cols4);
++        const size_t rbase = size_t(r) * size_t(cols4) * 4;
++        float ss = 0.0f;
++        if (aligned) {
++          for (int c = tid; c < cols4; c += 256) {
++            float4 v = float4(xr[c]);
++            ss = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ss))));
++          }
++        } else {
++          for (int c = tid; c < cols4; c += 256) {
++            const size_t b = rbase + size_t(c) * 4;
++            float4 v = float4(float(x[b]), float(x[b + 1]), float(x[b + 2]), float(x[b + 3]));
++            ss = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ss))));
++          }
++        }
++        ss = simd_sum(ss);
++        threadgroup float partial[8];
++        if (lane == 0) partial[sg] = ss;
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (sg == 0) {
++          float total = simd_sum(lane < 8 ? partial[lane] : 0.0f);
++          if (lane == 0) partial[0] = rsqrt(total / float(cols4 * 4) + eps[0]);
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        const float inv = partial[0];
++        if (aligned) {
++          for (int c = tid; c < cols4; c += 256) {
++            orow[c] = bfloat4(float4(xr[c]) * inv);
++          }
++        } else {
++          for (int c = tid; c < cols4; c += 256) {
++            const size_t b = rbase + size_t(c) * 4;
++            float4 v = float4(float(x[b]), float(x[b + 1]), float(x[b + 2]), float(x[b + 3])) * inv;
++            orow[c] = bfloat4(v);
++          }
++        }
++      )MSL",
++      "#include <metal_stdlib>\nusing namespace metal;\n",
++      /*ensure_row_contiguous=*/true,
++      /*atomic_outputs=*/false);
++  return fn;
++}
++
++inline array run_swiglu_bf16(
++    const array& gate,
++    const array& up,
++    int64_t rows,
++    int64_t cols,
++    StreamOrDevice s) {
++  const int rows_i = static_cast<int>(rows);
++  const int cols4 = static_cast<int>(cols >> 2);
++  const int tx = std::min(256, cols4);
++  const int ty = std::max(1, std::min(rows_i, 256 / std::max(1, tx)));
++  const int gx = ((cols4 + tx - 1) / tx) * tx;
++  const int gy = ((rows_i + ty - 1) / ty) * ty;
++  return swiglu_kernel()(
++      {gate, up},
++      {gate.shape()},
++      {bfloat16},
++      {gx, gy, 1},
++      {tx, ty, 1},
++      {},
++      std::nullopt,
++      false,
++      s)[0];
++}
++
++inline array run_ogate_bf16(
++    const array& og,
++    const array& y,
++    int64_t rows,
++    int64_t cols,
++    StreamOrDevice s) {
++  const int rows_i = static_cast<int>(rows);
++  const int cols4 = static_cast<int>(cols >> 2);
++  const int tx = std::min(256, cols4);
++  const int ty = std::max(1, std::min(rows_i, 256 / std::max(1, tx)));
++  const int gx = ((cols4 + tx - 1) / tx) * tx;
++  const int gy = ((rows_i + ty - 1) / ty) * ty;
++  return ogate_kernel()(
++      {og, y},
++      {y.shape()},
++      {bfloat16},
++      {gx, gy, 1},
++      {tx, ty, 1},
++      {},
++      std::nullopt,
++      false,
++      s)[0];
++}
++
++inline array run_rms_norm_bf16(
++    const array& x,
++    const std::optional<array>& w,
++    float eps_val,
++    StreamOrDevice s) {
++  const int rows = static_cast<int>(x.size() / x.shape(-1));
++  const array eps({eps_val}, ::mlx::core::float32);
++  if (w.has_value()) {
++    return rms_norm_w_kernel()(
++        {x, *w, eps},
++        {x.shape()},
++        {bfloat16},
++        {rows * 256, 1, 1},
++        {256, 1, 1},
++        {},
++        std::nullopt,
++        false,
++        s)[0];
++  }
++  return rms_norm_now_kernel()(
++      {x, eps},
++      {x.shape()},
++      {bfloat16},
++      {rows * 256, 1, 1},
++      {256, 1, 1},
++      {},
++      std::nullopt,
++      false,
++      s)[0];
++}
++
++// Fused interleaved RoPE over Q [1, Hq, T, D] and K [1, Hk, T, D] (BF16 in/out,
++// FP32 trig and rotation math, single rounding to BF16). Reads Q and K directly
++// through their evaluated strides (avoiding TRANSPOSE materialization).
++inline ::mlx::core::fast::CustomKernelFunction& rope_pair_kernel() {
++  static auto fn = ::mlx::core::fast::metal_kernel(
++      "et_fused_rope_pair_bf16",
++      {"q", "k", "pos", "inv_freq"},
++      {"q_out", "k_out"},
++      R"MSL(
++        const int64_t Hq = q_shape[1];
++        const int64_t T = q_shape[2];
++        const int64_t D = q_shape[3];
++        const int64_t Hk = k_shape[1];
++        const int64_t half_d = D >> 1;
++        const int64_t d = int64_t(thread_position_in_grid.x);
++        const int64_t t = int64_t(thread_position_in_grid.y);
++        const int64_t h = int64_t(thread_position_in_grid.z);
++        if (d >= half_d || t >= T || h >= Hq + Hk) return;
++        const float angle = pos[t * pos_strides[0]] * inv_freq[d * inv_freq_strides[0]];
++        const float c = metal::precise::cos(angle);
++        const float s = metal::precise::sin(angle);
++        const int64_t d0 = d * 2;
++        if (h < Hq) {
++          const int64_t qo = ((h * T + t) * D) + d0;
++          float2 xv;
++          if (q_strides[3] == 1 && ((q_strides[1] | q_strides[2]) & 1) == 0 &&
++              ((ulong)q & 3ul) == 0ul) {
++            const int64_t qi = h * q_strides[1] + t * q_strides[2] + d0;
++            xv = float2(*reinterpret_cast<device const bfloat2*>(q + qi));
++          } else {
++            const int64_t qi = h * q_strides[1] + t * q_strides[2] + d0 * q_strides[3];
++            xv = float2(float(q[qi]), float(q[qi + q_strides[3]]));
++          }
++          *reinterpret_cast<device bfloat2*>(q_out + qo) =
++              bfloat2(float2(fma(xv.x, c, -xv.y * s), fma(xv.x, s, xv.y * c)));
++        } else {
++          const int64_t hk = h - Hq;
++          const int64_t ko = ((hk * T + t) * D) + d0;
++          float2 xv;
++          if (k_strides[3] == 1 && ((k_strides[1] | k_strides[2]) & 1) == 0 &&
++              ((ulong)k & 3ul) == 0ul) {
++            const int64_t ki = hk * k_strides[1] + t * k_strides[2] + d0;
++            xv = float2(*reinterpret_cast<device const bfloat2*>(k + ki));
++          } else {
++            const int64_t ki = hk * k_strides[1] + t * k_strides[2] + d0 * k_strides[3];
++            xv = float2(float(k[ki]), float(k[ki + k_strides[3]]));
++          }
++          *reinterpret_cast<device bfloat2*>(k_out + ko) =
++              bfloat2(float2(fma(xv.x, c, -xv.y * s), fma(xv.x, s, xv.y * c)));
++        }
++      )MSL",
++      "#include <metal_stdlib>\nusing namespace metal;\n",
++      /*ensure_row_contiguous=*/false,
++      /*atomic_outputs=*/false);
++  return fn;
++}
++
++inline std::pair<array, array> run_rope_pair_bf16(
++    const array& q,
++    const array& k,
++    const array& pos_any,
++    const array& inv_any,
++    StreamOrDevice s) {
++  const int64_t Hq = q.shape(1);
++  const int64_t T = q.shape(2);
++  const int64_t D = q.shape(3);
++  const int64_t Hk = k.shape(1);
++  const int64_t half_d = D >> 1;
++  // Normalize pos -> [T] and inv_freq -> [half_d] contiguous 1D vectors.
++  array pos_1d = reshape(pos_any, {static_cast<int>(T)}, s);
++  array inv_1d = reshape(inv_any, {static_cast<int>(half_d)}, s);
++  const int tx = std::min(64, static_cast<int>(half_d));
++  const int ty = std::max(1, std::min(static_cast<int>(T), 256 / std::max(1, tx)));
++  const int gx = ((static_cast<int>(half_d) + tx - 1) / tx) * tx;
++  const int gy = ((static_cast<int>(T) + ty - 1) / ty) * ty;
++  const int gz = static_cast<int>(Hq + Hk);
++  auto outs = rope_pair_kernel()(
++      {q, k, pos_1d, inv_1d},
++      {q.shape(), k.shape()},
++      {bfloat16, bfloat16},
++      {gx, gy, gz},
++      {tx, ty, 1},
++      {},
++      std::nullopt,
++      false,
++      s);
++  return {std::move(outs[0]), std::move(outs[1])};
++}
++
++} // namespace executorch::backends::mlx::ops::fused
+diff --git a/backends/mlx/runtime/MLXInterpreter.h b/backends/mlx/runtime/MLXInterpreter.h
+index 3d707f4..fbb0ad1 100644
+--- a/backends/mlx/runtime/MLXInterpreter.h
++++ b/backends/mlx/runtime/MLXInterpreter.h
+@@ -10,6 +10,7 @@
+ 
+ #include "MLXCache.h"
+ #include "MLXExecutor.h"
++#include "MLXFusedOps.h"
+ 
+ #include <algorithm>
+ #include <limits>
+@@ -2434,8 +2435,20 @@ class Interpreter {
+       last_use = &st.temp_last_use[chain_idx];
+     }
+ 
+-    size_t idx = 0;
+-    for (const auto& instr : chain) {
++    for (size_t idx = 0; idx < chain.size();) {
++      const auto& instr = chain[idx];
++      size_t consumed = try_peephole(chain, idx, st, stream);
++      if (consumed > 0) {
++        const size_t end = idx + consumed - 1;
++        if (last_use != nullptr) {
++          for (size_t k = idx; k <= end; ++k) {
++            release_temp_slots(
++                chain[k], st, *last_use, static_cast<uint32_t>(k));
++          }
++        }
++        idx += consumed;
++        continue;
++      }
+       st.begin_op(idx, op_name(instr.op));
+       if (instr.op == OpCode::SCAN) {
+         exec_scan(
+@@ -2471,6 +2484,369 @@ class Interpreter {
+   }
+ 
+  private:
++
++  // Check that a temp tid written inside a fused window is neither a method
++  // output/mutable buffer nor read after `last_idx` before being overwritten.
++  static bool slot_dead_after(
++      const std::vector<Instruction>& chain,
++      size_t start_check,
++      Tid id,
++      uint32_t mutable_buffer_end) {
++    if (id.idx < mutable_buffer_end) {
++      return false;
++    }
++    for (size_t k = start_check; k < chain.size(); ++k) {
++      bool read = false;
++      bool written = false;
++      const auto& ins = chain[k];
++      for_each_tid(ins, [&](Tid t) {
++        if (t.idx == id.idx) {
++          read = true;
++        }
++      });
++      if (!read) {
++        continue;
++      }
++      // If this instruction writes `id` without reading it, the old value is
++      // dead; conservatively treat any reference via for_each_tid as live
++      // unless it's strictly the output slot of a simple unary/binary/astype.
++      if (ins.op == OpCode::ASTYPE) {
++        const auto& n = std::get<AsTypeNode>(ins.node);
++        if (n.x.idx != id.idx && n.out.idx == id.idx) written = true;
++      } else if (ins.op == OpCode::SIGMOID) {
++        const auto& n = std::get<SigmoidNode>(ins.node);
++        if (n.x.idx != id.idx && n.out.idx == id.idx) written = true;
++      } else if (ins.op == OpCode::MULTIPLY) {
++        const auto& n = std::get<MultiplyNode>(ins.node);
++        if (n.a.idx != id.idx && n.b.idx != id.idx && n.out.idx == id.idx) written = true;
++      } else if (ins.op == OpCode::RMS_NORM) {
++        const auto& n = std::get<RMSNormNode>(ins.node);
++        if (n.x.idx != id.idx && (!n.weight || n.weight->idx != id.idx) && n.out.idx == id.idx) written = true;
++      } else if (ins.op == OpCode::SLICE) {
++        const auto& n = std::get<SliceNode>(ins.node);
++        if (n.x.idx != id.idx && n.out.idx == id.idx) written = true;
++      } else if (ins.op == OpCode::ADD) {
++        const auto& n = std::get<AddNode>(ins.node);
++        if (n.a.idx != id.idx && n.b.idx != id.idx && n.out.idx == id.idx) written = true;
++      }
++      if (written) {
++        return true;
++      }
++      return false;
++    }
++    return true;
++  }
++
++  // Returns number of instructions consumed (0 if no fusion matched).
++  static size_t try_peephole(
++      const std::vector<Instruction>& chain,
++      size_t idx,
++      ExecutionState& st,
++      StreamOrDevice s) {
++    if (!ops::fused::enabled()) {
++      return 0;
++    }
++    using ST = ::executorch::aten::ScalarType;
++    const uint32_t mb_end = st.mutable_buffer_end;
++    const auto& i0 = chain[idx];
++
++    // Pattern A: FP32 SwiGLU with BF16 inputs and BF16 output (6 ops -> 1):
++    //   [0] ASTYPE(gate -> gf, Float)
++    //   [1] SIGMOID(gf -> sig)
++    //   [2] MULTIPLY(gf, sig -> silu)
++    //   [3] ASTYPE(up -> uf, Float)
++    //   [4] MULTIPLY(silu, uf -> prod)
++    //   [5] ASTYPE(prod -> out, BFloat16)
++    if (idx + 5 < chain.size() &&
++        i0.op == OpCode::ASTYPE &&
++        chain[idx + 1].op == OpCode::SIGMOID &&
++        chain[idx + 2].op == OpCode::MULTIPLY &&
++        chain[idx + 3].op == OpCode::ASTYPE &&
++        chain[idx + 4].op == OpCode::MULTIPLY &&
++        chain[idx + 5].op == OpCode::ASTYPE) {
++      const auto& a0 = std::get<AsTypeNode>(i0.node);
++      const auto& s1 = std::get<SigmoidNode>(chain[idx + 1].node);
++      const auto& m2 = std::get<MultiplyNode>(chain[idx + 2].node);
++      const auto& a3 = std::get<AsTypeNode>(chain[idx + 3].node);
++      const auto& m4 = std::get<MultiplyNode>(chain[idx + 4].node);
++      const auto& a5 = std::get<AsTypeNode>(chain[idx + 5].node);
++      const bool m2_ok =
++          (m2.a.idx == a0.out.idx && m2.b.idx == s1.out.idx) ||
++          (m2.b.idx == a0.out.idx && m2.a.idx == s1.out.idx);
++      const bool m4_ok =
++          (m4.a.idx == m2.out.idx && m4.b.idx == a3.out.idx) ||
++          (m4.b.idx == m2.out.idx && m4.a.idx == a3.out.idx);
++      if (a0.scalar_type == static_cast<int8_t>(ST::Float) && a3.scalar_type == static_cast<int8_t>(ST::Float) &&
++          a5.scalar_type == static_cast<int8_t>(ST::BFloat16) &&
++          s1.x.idx == a0.out.idx && m2_ok && m4_ok &&
++          a5.x.idx == m4.out.idx &&
++          a3.x.idx != a0.out.idx && a3.x.idx != s1.out.idx &&
++          a3.x.idx != m2.out.idx) {
++        const auto& gate = st.const_tensor_ref(a0.x);
++        const auto& up = st.const_tensor_ref(a3.x);
++        int64_t g_r = 0, g_c = 0, u_r = 0, u_c = 0;
++        if (ops::fused::token_matrix_shape(gate, g_r, g_c) &&
++            ops::fused::token_matrix_shape(up, u_r, u_c) &&
++            g_r == u_r && g_c == u_c &&
++            gate.shape() == up.shape() &&
++            slot_dead_after(chain, idx + 6, a0.out, mb_end) &&
++            slot_dead_after(chain, idx + 6, s1.out, mb_end) &&
++            slot_dead_after(chain, idx + 6, m2.out, mb_end) &&
++            slot_dead_after(chain, idx + 6, a3.out, mb_end) &&
++            slot_dead_after(chain, idx + 6, m4.out, mb_end)) {
++          st.set_tensor(
++              a5.out, ops::fused::run_swiglu_bf16(gate, up, g_r, g_c, s));
++          return 6;
++        }
++      }
++    }
++
++    // Pattern B: FP32 RMSNorm with BF16 input and BF16 output (3 ops -> 1):
++    //   [0] ASTYPE(x -> xf, Float)
++    //   [1] RMS_NORM(xf, w?, eps -> yf)
++    //   [2] ASTYPE(yf -> out, BFloat16)
++    if (idx + 2 < chain.size() &&
++        i0.op == OpCode::ASTYPE &&
++        chain[idx + 1].op == OpCode::RMS_NORM &&
++        chain[idx + 2].op == OpCode::ASTYPE) {
++      const auto& a0 = std::get<AsTypeNode>(i0.node);
++      const auto& rn = std::get<RMSNormNode>(chain[idx + 1].node);
++      const auto& a2 = std::get<AsTypeNode>(chain[idx + 2].node);
++      if (a0.scalar_type == static_cast<int8_t>(ST::Float) && a2.scalar_type == static_cast<int8_t>(ST::BFloat16) &&
++          rn.x.idx == a0.out.idx && a2.x.idx == rn.out.idx) {
++        const auto& x = st.const_tensor_ref(a0.x);
++        const bool w_ok = !rn.weight.has_value() ||
++            (st.const_tensor_ref(*rn.weight).dtype() == ::mlx::core::float32 &&
++             st.const_tensor_ref(*rn.weight).flags().row_contiguous &&
++             st.const_tensor_ref(*rn.weight).ndim() == 1 &&
++             st.const_tensor_ref(*rn.weight).shape(0) == x.shape(-1));
++        if (x.dtype() == ::mlx::core::bfloat16 && x.flags().row_contiguous &&
++            x.ndim() >= 2 && x.size() > 0 && x.shape(-1) > 0 &&
++            (x.shape(-1) & 3) == 0 && w_ok &&
++            slot_dead_after(chain, idx + 3, a0.out, mb_end) &&
++            slot_dead_after(chain, idx + 3, rn.out, mb_end)) {
++          std::optional<::mlx::core::array> w = std::nullopt;
++          if (rn.weight.has_value()) {
++            w = st.const_tensor_ref(*rn.weight);
++          }
++          st.set_tensor(
++              a2.out, ops::fused::run_rms_norm_bf16(x, w, rn.eps, s));
++          return 3;
++        }
++      }
++    }
++
++    // Pattern C: Output gate sigmoid(og) * y in BF16 (2 ops -> 1):
++    //   [0] SIGMOID(og -> sig)
++    //   [1] MULTIPLY(sig, y -> out)
++    if (idx + 1 < chain.size() &&
++        i0.op == OpCode::SIGMOID &&
++        chain[idx + 1].op == OpCode::MULTIPLY) {
++      const auto& s0 = std::get<SigmoidNode>(i0.node);
++      const auto& m1 = std::get<MultiplyNode>(chain[idx + 1].node);
++      const bool match =
++          (m1.a.idx == s0.out.idx && m1.b.idx != s0.out.idx) ||
++          (m1.b.idx == s0.out.idx && m1.a.idx != s0.out.idx);
++      if (match) {
++        const Tid y_tid = (m1.a.idx == s0.out.idx) ? m1.b : m1.a;
++        const auto& og = st.const_tensor_ref(s0.x);
++        const auto& y = st.const_tensor_ref(y_tid);
++        int64_t og_r = 0, og_c = 0, y_r = 0, y_c = 0;
++        if (ops::fused::token_matrix_shape(og, og_r, og_c) &&
++            ops::fused::token_matrix_shape(y, y_r, y_c) &&
++            og.shape() == y.shape() &&
++            (s0.out.idx == m1.out.idx ||
++             slot_dead_after(chain, idx + 2, s0.out, mb_end))) {
++          st.set_tensor(
++              m1.out, ops::fused::run_ogate_bf16(og, y, og_r, og_c, s));
++          return 2;
++        }
++      }
++    }
++
++    // Pattern D: Fused interleaved RoPE pair (31 ops -> 1) for T >= 2.
++    //   [0] MUL(pos, inv_freq -> freqs)
++    //   [1..3] COS -> EXPAND_DIMS -> EXPAND_DIMS (-> cos)
++    //   [4..6] SIN -> EXPAND_DIMS -> EXPAND_DIMS (-> sin)
++    //   [7..18]  rotate(q, cos, sin -> q_out)
++    //   [19..30] rotate(k, cos, sin -> k_out)
++    if (idx + 30 < chain.size() &&
++        i0.op == OpCode::MULTIPLY &&
++        chain[idx + 1].op == OpCode::COS &&
++        chain[idx + 2].op == OpCode::EXPAND_DIMS &&
++        chain[idx + 3].op == OpCode::EXPAND_DIMS &&
++        chain[idx + 4].op == OpCode::SIN &&
++        chain[idx + 5].op == OpCode::EXPAND_DIMS &&
++        chain[idx + 6].op == OpCode::EXPAND_DIMS) {
++      auto match_rot = [&](size_t base,
++                           Tid cos_tid,
++                           Tid sin_tid,
++                           Tid& x_tid,
++                           Tid& out_tid,
++                           std::vector<Tid>& temps) -> bool {
++        if (chain[base + 0].op != OpCode::ASTYPE ||
++            chain[base + 1].op != OpCode::SLICE ||
++            chain[base + 2].op != OpCode::SLICE ||
++            chain[base + 3].op != OpCode::MULTIPLY ||
++            chain[base + 4].op != OpCode::MULTIPLY ||
++            chain[base + 5].op != OpCode::SUBTRACT ||
++            chain[base + 6].op != OpCode::MULTIPLY ||
++            chain[base + 7].op != OpCode::MULTIPLY ||
++            chain[base + 8].op != OpCode::ADD ||
++            chain[base + 9].op != OpCode::STACK ||
++            chain[base + 10].op != OpCode::RESHAPE ||
++            chain[base + 11].op != OpCode::ASTYPE) {
++          return false;
++        }
++        const auto& a0 = std::get<AsTypeNode>(chain[base + 0].node);
++        const auto& sl0 = std::get<SliceNode>(chain[base + 1].node);
++        const auto& sl1 = std::get<SliceNode>(chain[base + 2].node);
++        const auto& m0 = std::get<MultiplyNode>(chain[base + 3].node);
++        const auto& m1 = std::get<MultiplyNode>(chain[base + 4].node);
++        const auto& sub = std::get<SubtractNode>(chain[base + 5].node);
++        const auto& m2 = std::get<MultiplyNode>(chain[base + 6].node);
++        const auto& m3 = std::get<MultiplyNode>(chain[base + 7].node);
++        const auto& add = std::get<AddNode>(chain[base + 8].node);
++        const auto& stk = std::get<StackNode>(chain[base + 9].node);
++        const auto& rsh = std::get<ReshapeNode>(chain[base + 10].node);
++        const auto& a1 = std::get<AsTypeNode>(chain[base + 11].node);
++        if (a0.scalar_type != static_cast<int8_t>(ST::Float) ||
++            a1.scalar_type != static_cast<int8_t>(ST::BFloat16)) {
++          return false;
++        }
++        if (sl0.x.idx != a0.out.idx || sl1.x.idx != a0.out.idx ||
++            sl0.step != 2 || sl1.step != 2) {
++          return false;
++        }
++        const int ax0 = resolve_int(sl0.axis, st);
++        const int ax1 = resolve_int(sl1.axis, st);
++        if ((ax0 != 3 && ax0 != -1) || (ax1 != 3 && ax1 != -1)) {
++          return false;
++        }
++        const int st0 = resolve_int(sl0.start, st);
++        const int st1 = resolve_int(sl1.start, st);
++        if (st0 != 0 || st1 != 1) {
++          return false;
++        }
++        auto is_mul_pair = [](const MultiplyNode& m, Tid p, Tid q) {
++          return (m.a.idx == p.idx && m.b.idx == q.idx) ||
++              (m.b.idx == p.idx && m.a.idx == q.idx);
++        };
++        if (!is_mul_pair(m0, sl0.out, cos_tid) ||
++            !is_mul_pair(m1, sl1.out, sin_tid) ||
++            sub.a.idx != m0.out.idx || sub.b.idx != m1.out.idx) {
++          return false;
++        }
++        if (!is_mul_pair(m2, sl0.out, sin_tid) ||
++            !is_mul_pair(m3, sl1.out, cos_tid) ||
++            !((add.a.idx == m2.out.idx && add.b.idx == m3.out.idx) ||
++              (add.b.idx == m2.out.idx && add.a.idx == m3.out.idx))) {
++          return false;
++        }
++        if (stk.tensors.size() != 2 ||
++            (stk.axis != 4 && stk.axis != -1) ||
++            stk.tensors[0].idx != sub.out.idx ||
++            stk.tensors[1].idx != add.out.idx ||
++            rsh.x.idx != stk.out.idx || a1.x.idx != rsh.out.idx) {
++          return false;
++        }
++        x_tid = a0.x;
++        out_tid = a1.out;
++        temps.insert(
++            temps.end(),
++            {a0.out, sl0.out, sl1.out, m0.out, m1.out, sub.out,
++             m2.out, m3.out, add.out, stk.out, rsh.out});
++        return true;
++      };
++
++      const auto& fmul = std::get<MultiplyNode>(i0.node);
++      const auto& c_op = std::get<CosNode>(chain[idx + 1].node);
++      const auto& ce1 = std::get<ExpandDimsNode>(chain[idx + 2].node);
++      const auto& ce2 = std::get<ExpandDimsNode>(chain[idx + 3].node);
++      const auto& s_op = std::get<SinNode>(chain[idx + 4].node);
++      const auto& se1 = std::get<ExpandDimsNode>(chain[idx + 5].node);
++      const auto& se2 = std::get<ExpandDimsNode>(chain[idx + 6].node);
++      if (c_op.x.idx == fmul.out.idx && ce1.x.idx == c_op.out.idx &&
++          ce2.x.idx == ce1.out.idx && s_op.x.idx == fmul.out.idx &&
++          se1.x.idx == s_op.out.idx && se2.x.idx == se1.out.idx) {
++        Tid q_tid{}, q_out_tid{}, k_tid{}, k_out_tid{};
++        std::vector<Tid> temps = {
++            fmul.out, c_op.out, ce1.out, ce2.out, s_op.out, se1.out, se2.out};
++        if (match_rot(idx + 7, ce2.out, se2.out, q_tid, q_out_tid, temps) &&
++            match_rot(idx + 19, ce2.out, se2.out, k_tid, k_out_tid, temps) &&
++            q_out_tid.idx != k_out_tid.idx) {
++          bool safe = true;
++          const auto& q_arr = st.const_tensor_ref(q_tid);
++          const auto& k_arr = st.const_tensor_ref(k_tid);
++          const auto& fa = st.const_tensor_ref(fmul.a);
++          const auto& fb = st.const_tensor_ref(fmul.b);
++          const auto norm_expand_axis = [](int axis, int out_ndim) {
++            return axis < 0 ? axis + out_ndim : axis;
++          };
++          const int ce1_ax = norm_expand_axis(ce1.axis, 3);
++          const int ce2_ax = norm_expand_axis(ce2.axis, 4);
++          const int se1_ax = norm_expand_axis(se1.axis, 3);
++          const int se2_ax = norm_expand_axis(se2.axis, 4);
++          const bool expand_ok = ce1_ax == 0 && (ce2_ax == 0 || ce2_ax == 1) &&
++              se1_ax == 0 && (se2_ax == 0 || se2_ax == 1);
++          if (expand_ok &&
++              q_arr.dtype() == ::mlx::core::bfloat16 &&
++              k_arr.dtype() == ::mlx::core::bfloat16 &&
++              fa.dtype() == ::mlx::core::float32 &&
++              fb.dtype() == ::mlx::core::float32 &&
++              std::max(fa.ndim(), fb.ndim()) == 2 &&
++              q_arr.ndim() == 4 && k_arr.ndim() == 4 &&
++              q_arr.shape(0) == 1 && k_arr.shape(0) == 1 &&
++              q_arr.shape(1) > 0 && k_arr.shape(1) > 0 &&
++              q_arr.shape(2) >= 2 &&
++              q_arr.shape(2) == k_arr.shape(2) &&
++              q_arr.shape(3) > 0 &&
++              q_arr.shape(3) == k_arr.shape(3) &&
++              (q_arr.shape(3) & 1) == 0) {
++            const int64_t T = q_arr.shape(2);
++            const int64_t half_d = q_arr.shape(3) >> 1;
++            const bool a_is_pos =
++                (fa.ndim() >= 2 && fa.shape(-1) == 1 && fa.size() == T &&
++                 fb.shape(-1) == half_d && fb.size() == half_d);
++            const bool b_is_pos =
++                (fb.ndim() >= 2 && fb.shape(-1) == 1 && fb.size() == T &&
++                 fa.shape(-1) == half_d && fa.size() == half_d);
++            if (a_is_pos || b_is_pos) {
++              for (Tid t : temps) {
++                if (t.idx == q_tid.idx || t.idx == k_tid.idx ||
++                    t.idx == fmul.a.idx || t.idx == fmul.b.idx ||
++                    t.idx == q_out_tid.idx || t.idx == k_out_tid.idx ||
++                    !slot_dead_after(chain, idx + 31, t, mb_end)) {
++                  safe = false;
++                  break;
++                }
++              }
++              if (safe) {
++                const auto& pos_arr = a_is_pos ? fa : fb;
++                const auto& inv_arr = a_is_pos ? fb : fa;
++                auto sl_ok = [&](const SliceNode& sl) {
++                  return resolve_int(sl.stop, st) >= q_arr.shape(3);
++                };
++                if (sl_ok(std::get<SliceNode>(chain[idx + 8].node)) &&
++                    sl_ok(std::get<SliceNode>(chain[idx + 9].node)) &&
++                    sl_ok(std::get<SliceNode>(chain[idx + 20].node)) &&
++                    sl_ok(std::get<SliceNode>(chain[idx + 21].node))) {
++                  auto [qo, ko] = ops::fused::run_rope_pair_bf16(
++                      q_arr, k_arr, pos_arr, inv_arr, s);
++                  st.set_tensor(q_out_tid, std::move(qo));
++                  st.set_tensor(k_out_tid, std::move(ko));
++                  return 31;
++                }
++              }
++            }
++          }
++        }
++      }
++    }
++
++    return 0;
++  }
++
+   // Drop every temp whose last use in this chain is the instruction just run.
+   // Ids run Constant -> Input -> Output -> MutableBuffer -> Temp, so
+   // `>= mutable_buffer_end` is neither a method output nor a caller-visible

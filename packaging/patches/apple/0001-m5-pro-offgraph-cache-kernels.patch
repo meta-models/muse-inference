@@ -1,0 +1,112 @@
+# muse-glimmer: enable M5 Max off-graph cache kernels on M5 Pro and M5
+#
+# The M4 Max off-graph cache attention targets already set also_runs_on for
+# M4 Pro and M4, while the M5 Max targets omitted M5 Pro and M5, leaving
+# Apple M5 Pro with 0 registered cache kernel chains at runtime.
+#
+# Register both apple-m5-max-offgraph-bf16 and apple-m5-max-offgraph-q4
+# for Apple M5 Pro and Apple M5, update the recorded target digests, and
+# mirror the M4 entry in test_helion_kernels.py.
+#
+diff --git a/examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_bf16.py b/examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_bf16.py
+index 1ade535..db86d4e 100644
+--- a/examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_bf16.py
++++ b/examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_bf16.py
+@@ -183,6 +183,7 @@ CHAINS = (
+ TARGET = HelionTarget(
+     "apple-m5-max-offgraph-bf16",
+     chip="Apple M5 Max",
++    also_runs_on=("Apple M5 Pro", "Apple M5"),
+     ops=(
+         HelionOp(
+             torch.ops.mlx_helion.cache_attention.default,
+diff --git a/examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_bf16_kernels.cpp b/examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_bf16_kernels.cpp
+index b07039e..9c2a884 100644
+--- a/examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_bf16_kernels.cpp
++++ b/examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_bf16_kernels.cpp
+@@ -2,7 +2,7 @@
+ // executorch.examples.models.muse_glimmer.helion_kernels.m5_max_offgraph_bf16; regenerate rather than edit.
+ //
+ // Target apple-m5-max-offgraph-bf16: 15 off-graph cache attention chains,
+-// pinned for Apple M5 Max.
++// pinned for Apple M5 Max, and run on Apple M5 Pro and Apple M5 too.
+ //
+ // Captured with Helion b36ebfa3d5b7e820f45daad682e0827cd96807a5 and torch 2.15.0 on Apple M5 Max,
+ // from these inputs (generate_cache_kernels.inputs):
+@@ -12,7 +12,7 @@
+ //   kernel cache_flat_attention_partial 69aa15f83829f35f
+ //   kernel cache_ring_attention_partial 0993e6e82524be96
+ //   registry 6a3e84c8eb002739
+-//   target 235adcf556407f3a
++//   target 3c9979ea91bbe910
+ 
+ #include "MLXCacheKernels.h"
+ 
+@@ -32021,6 +32021,7 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
+            exact_grid({4096, 2, 1}), {128, 2, 1}},
+        },
+        /*result_launch=*/1, /*result_index=*/0},
+-    }});
++    },
++    {"Apple M5 Pro", "Apple M5"}});
+ 
+ } // namespace
+diff --git a/examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_q4.py b/examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_q4.py
+index e383560..d9e3b23 100644
+--- a/examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_q4.py
++++ b/examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_q4.py
+@@ -174,6 +174,7 @@ def decode_chains():
+ TARGET = HelionTarget(
+     "apple-m5-max-offgraph-q4",
+     chip="Apple M5 Max",
++    also_runs_on=("Apple M5 Pro", "Apple M5"),
+     ops=(
+         HelionOp(
+             torch.ops.mlx_helion.cache_attention_compressed.default, decode_chains()
+diff --git a/examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_q4_kernels.cpp b/examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_q4_kernels.cpp
+index 4711ed2..c87c6d7 100644
+--- a/examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_q4_kernels.cpp
++++ b/examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_q4_kernels.cpp
+@@ -2,7 +2,7 @@
+ // executorch.examples.models.muse_glimmer.helion_kernels.m5_max_offgraph_q4; regenerate rather than edit.
+ //
+ // Target apple-m5-max-offgraph-q4: 10 off-graph cache attention chains,
+-// pinned for Apple M5 Max.
++// pinned for Apple M5 Max, and run on Apple M5 Pro and Apple M5 too.
+ //
+ // Captured with Helion 6b842c2cd013672e56447bab25d709acee13ba68 and torch 2.15.0 on Apple M5 Max,
+ // from these inputs (generate_cache_kernels.inputs):
+@@ -11,7 +11,7 @@
+ //   kernel gqa_attention_combine b4d586c9915572b6
+ //   kernel q4kv_partial 1103992ee20f2fa0
+ //   registry 6a3e84c8eb002739
+-//   target f5d1a2d258d2abf2
++//   target 368f05bdec41ecf7
+ 
+ #include "MLXCacheKernels.h"
+ 
+@@ -29190,6 +29190,7 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
+            exact_grid({32768, 1, 1}), {128, 1, 1}},
+        },
+        /*result_launch=*/1, /*result_index=*/0, /*kv_storage=*/1},
+-    }});
++    },
++    {"Apple M5 Pro", "Apple M5"}});
+ 
+ } // namespace
+diff --git a/examples/models/muse-glimmer/tests/test_helion_kernels.py b/examples/models/muse-glimmer/tests/test_helion_kernels.py
+index a6d1ee9..40361a9 100644
+--- a/examples/models/muse-glimmer/tests/test_helion_kernels.py
++++ b/examples/models/muse-glimmer/tests/test_helion_kernels.py
+@@ -58,7 +58,10 @@ TARGETS = tuple(
+     )
+ )
+ #: The other chips of a target chip's GPU generation that run its chains.
+-ALSO_RUNS_ON = {"Apple M4 Max": ("Apple M4 Pro", "Apple M4")}
++ALSO_RUNS_ON = {
++    "Apple M5 Max": ("Apple M5 Pro", "Apple M5"),
++    "Apple M4 Max": ("Apple M4 Pro", "Apple M4"),
++}
+ #: A 4-bit chain's absolute tolerance against the codec reference, over the
+ #: test's values (|K|, |V| < 1): BF16's rounding of P in P.V.
+ ATOL_Q4 = 2e-3
