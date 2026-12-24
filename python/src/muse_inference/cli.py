@@ -212,6 +212,39 @@ by the client on each request.""",
         help="DFlash or DFlash2 draft .ptn for a .ptn model; turns DFlash on unless --no-dflash "
         "(default: dflash.ptn or dflash2.ptn next to the model)",
     )
+    intel = command.add_argument_group("Intel Arc / Battlemage (Catalyst-ZE)")
+    intel.add_argument(
+        "--intel-ze", action="store_true",
+        help="Serve official MXFP4 .amuse weights via the pinned Apache-2.0 Annul Catalyst-ZE runtime",
+    )
+    intel.add_argument(
+        "--intel-pp", type=int, metavar="N",
+        help="Number of Intel GPUs for pipeline parallelism (1=single card, 2=PP2, 3=PP3, ...)",
+    )
+    intel.add_argument(
+        "--intel-devices", metavar="BDF[,BDF...]",
+        help="Ordered Intel GPU PCI BDFs (default: auto-discover vendor 0x8086 display GPUs)",
+    )
+    intel.add_argument(
+        "--intel-layers", metavar="L0[,L1...]",
+        help="Explicit layer counts per pipeline stage (must sum to the model layer count)",
+    )
+    intel.add_argument(
+        "--intel-binary", metavar="PATH",
+        help="Path to annul_muse_serve (default: MUSE_INFERENCE_INTEL_BIN or PATH)",
+    )
+    intel.add_argument(
+        "--intel-zebin", metavar="PATH",
+        help="Path to offline-compiled Catalyst-ZE module produced by ocloc (e.g. muse_bmg_g31_bmg.bin)",
+    )
+    intel.add_argument(
+        "--intel-assistant", metavar="DIR",
+        help="Directory holding assistant/muse_dflash2.amuse (default: <model>/assistant)",
+    )
+    intel.add_argument(
+        "--intel-kv-quant", choices=["fp16", "tq4"], default=None,
+        help="KV cache precision for Catalyst-ZE: fp16 or 4-bit TurboQuant tq4 (default: fp16)",
+    )
     return root
 
 
@@ -256,7 +289,15 @@ def main(argv: list[str] | None = None) -> int:
             root.error("a model name is required; use pull --list to see available models")
     script = None
     if args.command == "serve":
+        intel_option_names = (
+            "intel_pp", "intel_devices", "intel_layers", "intel_binary",
+            "intel_zebin", "intel_assistant", "intel_kv_quant",
+        )
+        if not args.intel_ze and any(getattr(args, name) is not None for name in intel_option_names):
+            root.error("--intel-* options require --intel-ze")
         target = args.target or args.launch
+        if args.intel_ze and target:
+            root.error("--intel-ze does not support client or script launch targets yet")
         if target and target not in CLIENTS:
             script = Path(target)
             if script.suffix != ".py" or not script.is_file():
@@ -303,6 +344,28 @@ def main(argv: list[str] | None = None) -> int:
                 and reusable_server(settings, expected_id=values.get("model_id"))
             ):
                 return launch_script(None, settings, script, script_args)
+        if args.intel_ze:
+            if not settings.model:
+                raise ValueError("--intel-ze requires --model pointing to a directory containing muse_target.amuse.")
+            from .intel_ze import serve_intel_ze
+
+            return serve_intel_ze(
+                Path(settings.model),
+                binary=args.intel_binary,
+                zebin=args.intel_zebin,
+                assistant_dir=args.intel_assistant,
+                pp=args.intel_pp,
+                devices_spec=args.intel_devices,
+                layers_spec=args.intel_layers,
+                dflash=settings.dflash,
+                dflash_n_draft=settings.dflash_n_draft,
+                host=settings.host,
+                port=settings.port,
+                model_id=settings.model_id,
+                context=settings.context,
+                slots=settings.concurrency,
+                kv_quant=args.intel_kv_quant or "fp16",
+            )
         check_platform()
         pulled = None
         if settings.model:
