@@ -359,10 +359,14 @@ def main(*, editable: bool = False) -> None:
                 raise RuntimeError(f"Missing GNU runtime library: {runtime / name}")
         linux["check_cxx_runtime"](runtime / "libstdc++.so.6")
         os.environ["MUSE_INFERENCE_CXX_RUNTIME_DIR"] = str(runtime)
+    patch_backend = "rocm" if rocm else "cuda" if cuda else "apple"
+    patches = runpy.run_path(str(ROOT / "packaging/patches.py"))
+    applied_patch_names = patches["relative_patch_names"](patch_backend)
+    patch_digest = patches["patches_hash"](patch_backend)
     local_changes = acquisition["local_source_hash"](source) if editable else ""
     source_id = f"{revision}-{local_changes}" if local_changes else revision
     key = hashlib.sha256(
-        f"clean-worker:{target}:{source}:{source_id}:{minimum}:{sys.version_info[:2]}:{torch_version}:{os.environ.get('TORCH_CUDA_ARCH_LIST', '')}{toolchain_cache_key}".encode()
+        f"clean-worker:{target}:{source}:{source_id}:{minimum}:{sys.version_info[:2]}:{torch_version}:{os.environ.get('TORCH_CUDA_ARCH_LIST', '')}:patches:{patch_digest}{toolchain_cache_key}".encode()
     ).hexdigest()[:16]
     # Release builds supply a private scratch cache; local builds stay incremental.
     cache = os.environ.get(
@@ -388,6 +392,7 @@ def main(*, editable: bool = False) -> None:
             with tempfile.TemporaryDirectory(dir=snapshot.parent) as temporary:
                 staged = Path(temporary) / "executorch"
                 acquisition["copy_sources"](source, staged, editable=editable)
+                patches["apply_patches"](staged, patch_backend)
                 staged.rename(snapshot)
         ffmpeg_prefix = None
         if cuda:
@@ -467,6 +472,9 @@ def main(*, editable: bool = False) -> None:
             metadata.update(rocm_version=toolchain["version"], gpu_targets=toolchain["targets"], ggml_backend_dl=True)
             if local_changes:
                 metadata["local_changes"] = local_changes
+            if applied_patch_names:
+                metadata["patches"] = applied_patch_names
+                metadata["patches_hash"] = patch_digest
             payload = build / "examples/models/muse-glimmer-rocm"
             collect_rocm_payload(build, worker / "muse_glimmer_batching_worker", payload, metadata, licenses)
             worker = payload
@@ -480,7 +488,14 @@ def main(*, editable: bool = False) -> None:
             else:
                 raise RuntimeError("The ExecuTorch build did not provide MLX_METALLIB_PATH")
         staging = runpy.run_path(str(ROOT / "packaging/stage.py"))
-        staging["stage"](source, worker, editable=editable, ffmpeg_prefix=ffmpeg_prefix)
+        staging["stage"](
+            source,
+            worker,
+            editable=editable,
+            ffmpeg_prefix=ffmpeg_prefix,
+            applied_patches=applied_patch_names,
+            patches_hash=patch_digest if applied_patch_names else "",
+        )
 
 
 if __name__ == "__main__":
