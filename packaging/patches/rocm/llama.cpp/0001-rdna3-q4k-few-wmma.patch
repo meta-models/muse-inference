@@ -1,0 +1,305 @@
+# ggml-hip: add RDNA3 WMMA few-row Q4_K matmul with deterministic split-K
+#
+# Handles Q4_K F32 batch widths 2..16 in ggml_cuda_mul_mat_q (requiring
+# 16-byte aligned src0_d and GGML_CUDA_CC_IS_RDNA3(cc), matching
+# AMD_WMMA_256B_AVAILABLE) and routes widths 5..8 from ggml-cuda.cu on
+# RDNA3/RDNA3.5 (gfx11xx), leaving B<=4 on MMVQ.
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index c014bbe..70f2c50 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2578,6 +2578,15 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+     }
+     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVQ and MMQ
+     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc);
++#if defined(GGML_USE_HIP)
++    if (src0->type == GGML_TYPE_Q4_K && src1->type == GGML_TYPE_F32 &&
++        ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
++        ne00 > 0 && ne01 > 0 && ne10 == ne00 && ne00 % QK_K == 0 &&
++        ne11 >= 5 && ne11 <= 8 && ne1 == ne11 && GGML_CUDA_CC_IS_RDNA3(cc)) {
++        ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
++        return;
++    }
++#endif // defined(GGML_USE_HIP)
+     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
+         return;
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index c9bcbc2..aee8049 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -161,6 +161,232 @@ static int ggml_cuda_mmq_get_J_best(
+     return J_best;
+ }
+ 
++#if defined(GGML_USE_HIP)
++#if defined(AMD_WMMA_256B_AVAILABLE)
++static __device__ __forceinline__ int q4k_few_unpack_sc(const int * sc, int ksc) {
++    return ((sc[(ksc % 2) + (ksc != 0)] >> (4 * (ksc & (ksc / 2)))) & 0x0F0F0F0F) |
++           ((sc[ksc / 2]                 >> (2 * (ksc % 2)))       & 0x30303030);
++}
++#endif // defined(AMD_WMMA_256B_AVAILABLE)
++
++// Fast few-row Q4_K x Q8_1_MMQ kernel for RDNA3/RDNA3.5 (gfx11xx) using WMMA 16x16x16 iu8 + f16->f32.
++// Handles Q4_K F32 batch widths 2..16 in ggml_cuda_mul_mat_q and routes widths 5..8 from ggml-cuda.cu.
++// Streams Q4_K weights directly from VRAM into registers (zero weight LDS), caching only the small
++// M<=16 activation tile in LDS and reusing each B fragment across NT output row tiles per warp.
++// For narrow outputs (e.g., K/V or Q/gate projections), SPLIT_K writes per-split partial tiles into
++// tmp[split, col, row] for deterministic fixed-order reduction without atomics.
++template <int M_TILE, int NWARPS, int NT, int K_TILE, bool HAS_M_TAIL, bool SPLIT_K>
++__launch_bounds__(NWARPS * 32)
++static __global__ void mul_mat_q4_k_few_wmma_hip(
++        const block_q4_K * __restrict__ x,
++        const block_q8_1_mmq * __restrict__ y,
++        float * __restrict__ dst,
++        const int nrows_x,
++        const int ncols_y,
++        const int stride_row_x,
++        const int stride_col_dst,
++        const int nblocks_k) {
++#if defined(AMD_WMMA_256B_AVAILABLE)
++    using int32x4_t = __attribute__((__vector_size__(4 * sizeof(int)))) int;
++    using int32x8_t = __attribute__((__vector_size__(8 * sizeof(int)))) int;
++    using halfx16_t = __attribute__((ext_vector_type(16))) _Float16;
++    using floatx8_t = __attribute__((ext_vector_type(8))) float;
++
++    static_assert(offsetof(block_q8_1_mmq, qs) % 16 == 0, "block_q8_1_mmq::qs must be 16-byte aligned");
++
++    alignas(16) __shared__ int32_t sm_y_qs[K_TILE * 2][M_TILE][32];
++    alignas(16) __shared__ half2   sm_y_ds[K_TILE * 2][M_TILE][4];
++
++    const int tid = threadIdx.y * 32 + threadIdx.x;
++    const int nthreads = NWARPS * 32;
++    const int lane = threadIdx.x;
++    const int lane16 = lane & 15;
++    const int lane_hi = lane >> 4;
++    const int row_base = (blockIdx.x * NWARPS + threadIdx.y) * (16 * NT);
++
++    int kb_begin = 0;
++    int kb_end = nblocks_k;
++    float * out_base = dst;
++    int out_stride = stride_col_dst;
++    if constexpr (SPLIT_K) {
++        kb_begin = ((int)blockIdx.y * nblocks_k) / (int)gridDim.y;
++        kb_end   = (((int)blockIdx.y + 1) * nblocks_k) / (int)gridDim.y;
++        out_base = dst + (int64_t)blockIdx.y * ncols_y * nrows_x;
++        out_stride = nrows_x;
++    }
++
++    floatx8_t acc[NT];
++#pragma unroll
++    for (int t = 0; t < NT; ++t) {
++        acc[t] = (floatx8_t){0, 0, 0, 0, 0, 0, 0, 0};
++    }
++
++    const block_q4_K * x_row[NT];
++#pragma unroll
++    for (int t = 0; t < NT; ++t) {
++        const int r = min(row_base + t * 16 + lane16, nrows_x - 1);
++        x_row[t] = x + (int64_t)r * stride_row_x;
++    }
++
++    for (int kb0 = kb_begin; kb0 < kb_end; kb0 += K_TILE) {
++        const int kend = min(K_TILE, kb_end - kb0);
++        const int tot_y_int4 = kend * 2 * M_TILE * 8;
++        for (int idx = tid; idx < tot_y_int4; idx += nthreads) {
++            const int w4 = idx & 7;
++            const int j  = (idx >> 3) % M_TILE;
++            const int mk = (idx >> 3) / M_TILE;
++            if constexpr (HAS_M_TAIL) {
++                if (j >= ncols_y) {
++                    ((int4 *)sm_y_qs[mk][j])[w4] = make_int4(0, 0, 0, 0);
++                    continue;
++                }
++            }
++            const int4 * src = (const int4 *)(y + (int64_t)(kb0 * 2 + mk) * ncols_y + j)->qs;
++            ((int4 *)sm_y_qs[mk][j])[w4] = src[w4];
++        }
++        const int tot_y_ds = kend * 2 * M_TILE * 4;
++        for (int idx = tid; idx < tot_y_ds; idx += nthreads) {
++            const int di = idx & 3;
++            const int j  = (idx >> 2) % M_TILE;
++            const int mk = (idx >> 2) / M_TILE;
++            if constexpr (HAS_M_TAIL) {
++                if (j >= ncols_y) {
++                    sm_y_ds[mk][j][di] = make_half2(0.0f, 0.0f);
++                    continue;
++                }
++            }
++            sm_y_ds[mk][j][di] = (y + (int64_t)(kb0 * 2 + mk) * ncols_y + j)->ds4[di];
++        }
++        __syncthreads();
++
++        for (int kk = 0; kk < kend; ++kk) {
++            const int kb = kb0 + kk;
++            halfx16_t b_m = {0};
++            float dsB_self[8];
++#pragma unroll
++            for (int s = 0; s < 8; ++s) {
++                const half2 ds = sm_y_ds[kk * 2 + (s >> 2)][lane16][s & 3];
++                dsB_self[s] = __half2float(ds.x);
++                b_m[s] = (_Float16)ds.y;
++            }
++
++            float d_a[NT][8];
++            const block_q4_K * bq[NT];
++#pragma unroll
++            for (int t = 0; t < NT; ++t) {
++                bq[t] = x_row[t] + kb;
++                const int * sc32 = (const int *)bq[t]->scales;
++                const int sc03 = q4k_few_unpack_sc(sc32, 0);
++                const int sc47 = q4k_few_unpack_sc(sc32, 1);
++                const int m03  = q4k_few_unpack_sc(sc32, 2);
++                const int m47  = q4k_few_unpack_sc(sc32, 3);
++                const float2 dm = __half22float2(bq[t]->dm);
++                const float mw = -dm.y;
++                const uint8_t * sc8_03 = (const uint8_t *)&sc03;
++                const uint8_t * sc8_47 = (const uint8_t *)&sc47;
++                const uint8_t * m8_03  = (const uint8_t *)&m03;
++                const uint8_t * m8_47  = (const uint8_t *)&m47;
++                halfx16_t a_m = {0};
++#pragma unroll
++                for (int s = 0; s < 4; ++s) {
++                    d_a[t][s]     = dm.x * float(sc8_03[s]);
++                    d_a[t][s + 4] = dm.x * float(sc8_47[s]);
++                    a_m[s]        = (_Float16)(mw * float(m8_03[s]));
++                    a_m[s + 4]    = (_Float16)(mw * float(m8_47[s]));
++                }
++                acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(b_m, a_m, acc[t]);
++            }
++
++#pragma unroll
++            for (int g = 0; g < 4; ++g) {
++                const int mk = kk * 2 + (g >> 1);
++                const int sb0 = 2 * g;
++                const int sb1 = 2 * g + 1;
++                const int ys0 = (g & 1) * 16;
++                const int ys1 = ys0 + 8;
++                const int * bptr0 = &sm_y_qs[mk][lane16][ys0];
++                const int * bptr1 = &sm_y_qs[mk][lane16][ys1];
++                const int32x4_t b0_lo = *(const int32x4_t *)(bptr0 + 0);
++                const int32x4_t b1_lo = *(const int32x4_t *)(bptr0 + 4);
++                const int32x4_t b0_hi = *(const int32x4_t *)(bptr1 + 0);
++                const int32x4_t b1_hi = *(const int32x4_t *)(bptr1 + 4);
++
++                float dsB_lo_col[8], dsB_hi_col[8];
++#pragma unroll
++                for (int l = 0; l < 8; ++l) {
++                    dsB_lo_col[l] = __shfl(dsB_self[sb0], 2 * l + lane_hi, 16);
++                    dsB_hi_col[l] = __shfl(dsB_self[sb1], 2 * l + lane_hi, 16);
++                }
++
++#pragma unroll
++                for (int t = 0; t < NT; ++t) {
++                    const uint4 * qs4 = (const uint4 *)bq[t]->qs;
++                    const uint4 q0 = qs4[2 * g + 0];
++                    const uint4 q1 = qs4[2 * g + 1];
++
++                    const int32x4_t a0_lo = {int(q0.x & 0x0F0F0F0Fu), int(q0.y & 0x0F0F0F0Fu), int(q0.z & 0x0F0F0F0Fu), int(q0.w & 0x0F0F0F0Fu)};
++                    const int32x4_t a1_lo = {int(q1.x & 0x0F0F0F0Fu), int(q1.y & 0x0F0F0F0Fu), int(q1.z & 0x0F0F0F0Fu), int(q1.w & 0x0F0F0F0Fu)};
++                    int32x8_t c_lo = {0, 0, 0, 0, 0, 0, 0, 0};
++                    c_lo = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b0_lo, false, a0_lo, c_lo, false);
++                    c_lo = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b1_lo, false, a1_lo, c_lo, false);
++
++                    const int32x4_t a0_hi = {int((q0.x >> 4) & 0x0F0F0F0Fu), int((q0.y >> 4) & 0x0F0F0F0Fu), int((q0.z >> 4) & 0x0F0F0F0Fu), int((q0.w >> 4) & 0x0F0F0F0Fu)};
++                    const int32x4_t a1_hi = {int((q1.x >> 4) & 0x0F0F0F0Fu), int((q1.y >> 4) & 0x0F0F0F0Fu), int((q1.z >> 4) & 0x0F0F0F0Fu), int((q1.w >> 4) & 0x0F0F0F0Fu)};
++                    int32x8_t c_hi = {0, 0, 0, 0, 0, 0, 0, 0};
++                    c_hi = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b0_hi, false, a0_hi, c_hi, false);
++                    c_hi = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, b1_hi, false, a1_hi, c_hi, false);
++
++                    const float da0 = d_a[t][sb0];
++                    const float da1 = d_a[t][sb1];
++#pragma unroll
++                    for (int l = 0; l < 8; ++l) {
++                        acc[t][l] = fmaf(da0 * dsB_lo_col[l], float(c_lo[l]), acc[t][l]);
++                        acc[t][l] = fmaf(da1 * dsB_hi_col[l], float(c_hi[l]), acc[t][l]);
++                    }
++                }
++            }
++        }
++        __syncthreads();
++    }
++
++#pragma unroll
++    for (int t = 0; t < NT; ++t) {
++        const int row = row_base + t * 16 + lane16;
++        if (row < nrows_x) {
++#pragma unroll
++            for (int l = 0; l < 8; ++l) {
++                const int col = 2 * l + lane_hi;
++                if constexpr (HAS_M_TAIL) {
++                    if (col >= ncols_y) continue;
++                }
++                out_base[(int64_t)col * out_stride + row] = acc[t][l];
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(x, y, dst, nrows_x, ncols_y, stride_row_x, stride_col_dst, nblocks_k);
++    NO_DEVICE_CODE;
++#endif // defined(AMD_WMMA_256B_AVAILABLE)
++}
++
++static __global__ void q4k_few_reduce_split_k_hip(
++        const float * __restrict__ tmp, float * __restrict__ dst,
++        const int nrows_x, const int ncols_y, const int stride_col_dst, const int split_k) {
++    const int row = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
++    const int col = (int)blockIdx.y;
++    if (row >= nrows_x || col >= ncols_y) {
++        return;
++    }
++    const int64_t total = (int64_t)nrows_x * ncols_y;
++    const int64_t idx = (int64_t)col * nrows_x + row;
++    float sum = 0.0f;
++    for (int s = 0; s < split_k; ++s) {
++        sum += tmp[(int64_t)s * total + idx];
++    }
++    dst[(int64_t)col * stride_col_dst + row] = sum;
++}
++#endif // defined(GGML_USE_HIP)
++
+ void ggml_cuda_mul_mat_q(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+         const ggml_cuda_mm_fusion_args_host * fusion) {
+@@ -307,6 +533,41 @@ void ggml_cuda_mul_mat_q(
+             ne02, ne12, s02, s12, s2,
+             ne03, ne13, s03, s13, s3,
+             ntj, J_best, fusion_device};
++#if defined(GGML_USE_HIP)
++        if (src0->type == GGML_TYPE_Q4_K && src1->type == GGML_TYPE_F32 && fusion == nullptr &&
++            ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
++            ne00 > 0 && ne01 > 0 && ne10 == ne00 && ne00 % QK_K == 0 &&
++            ne11 >= 2 && ne11 <= 16 && ne1 == ne11 &&
++            (reinterpret_cast<uintptr_t>(src0_d) % 16) == 0 &&
++            GGML_CUDA_CC_IS_RDNA3(cc)) {
++            const int nblocks_k = ne00 / QK_K;
++            const auto * x_ptr = (const block_q4_K *)src0_d;
++            const auto * y_ptr = (const block_q8_1_mmq *)src1_q8_1.ptr;
++            const bool use_sk = ne01 <= 4096 && s1 == ne01 && nblocks_k >= 16;
++            const int sk = use_sk ? min(nblocks_k, (ne01 <= 512) ? 16 : 4) : 1;
++            const int nw = (!use_sk && ne01 >= 16384) ? 2 : 4;
++            const int rows_per_wg = nw * 16 * 2;
++            const dim3 grid((ne01 + rows_per_wg - 1) / rows_per_wg, sk, 1);
++            const dim3 block(32, nw, 1);
++            const bool tail = ne11 != 16;
++            if (sk > 1) {
++                const int64_t total = (int64_t)ne01 * ne11;
++                ggml_cuda_pool_alloc<float> tmp_sk(ctx.pool(), (size_t)sk * total);
++                if (tail) mul_mat_q4_k_few_wmma_hip<16, 4, 2, 1, true,  true><<<grid, block, 0, stream>>>(x_ptr, y_ptr, tmp_sk.ptr, ne01, ne11, s01, ne01, nblocks_k);
++                else      mul_mat_q4_k_few_wmma_hip<16, 4, 2, 1, false, true><<<grid, block, 0, stream>>>(x_ptr, y_ptr, tmp_sk.ptr, ne01, ne11, s01, ne01, nblocks_k);
++                const dim3 rgrid((ne01 + 255) / 256, (unsigned int)ne11, 1);
++                q4k_few_reduce_split_k_hip<<<rgrid, 256, 0, stream>>>(tmp_sk.ptr, dst_d, ne01, ne11, s1, sk);
++            } else if (nw == 2) {
++                if (tail) mul_mat_q4_k_few_wmma_hip<16, 2, 2, 1, true,  false><<<grid, block, 0, stream>>>(x_ptr, y_ptr, dst_d, ne01, ne11, s01, s1, nblocks_k);
++                else      mul_mat_q4_k_few_wmma_hip<16, 2, 2, 1, false, false><<<grid, block, 0, stream>>>(x_ptr, y_ptr, dst_d, ne01, ne11, s01, s1, nblocks_k);
++            } else {
++                if (tail) mul_mat_q4_k_few_wmma_hip<16, 4, 2, 1, true,  false><<<grid, block, 0, stream>>>(x_ptr, y_ptr, dst_d, ne01, ne11, s01, s1, nblocks_k);
++                else      mul_mat_q4_k_few_wmma_hip<16, 4, 2, 1, false, false><<<grid, block, 0, stream>>>(x_ptr, y_ptr, dst_d, ne01, ne11, s01, s1, nblocks_k);
++            }
++            CUDA_CHECK(cudaGetLastError());
++            return;
++        }
++#endif // defined(GGML_USE_HIP)
+         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+         return;
+     }

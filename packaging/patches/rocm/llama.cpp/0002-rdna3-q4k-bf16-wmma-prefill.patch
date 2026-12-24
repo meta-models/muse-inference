@@ -1,0 +1,328 @@
+# ggml-hip: add double-buffered K=32 Q4_K x BF16 WMMA prefill and mid-batch kernels for RDNA3
+#
+# Replaces the single-buffered 128x128 K=64 kernel with a double-buffered
+# K_STEP=32 BF16 WMMA kernel (1 barrier per step, group-level Q4_K nibble load
+# reuse, exact IEEE RNE pack2_bf16_rne_hip helper preserving Inf and quieting
+# NaNs, and 16-byte-aligned uint4 LDS accesses) for F32 activations with
+# ne11 >= 48 (16-byte aligned src0_d and src1_d, ne00 > 0, ne01 > 0,
+# ne10 == ne00, ne00 % QK_K == 0, GGML_CUDA_CC_IS_RDNA3(cc)).
+# Uses 256x128 (61440 B LDS, 512 threads) when ne11 >= 224 && ne01 >= 1024 &&
+# smpbo >= 61440, and 128x64 (30720 B LDS, 256 threads) when smpbo >= 30720 to
+# cover mid-batch widths (48..223) and narrow projections (e.g., K/V) without
+# CU underutilization.
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index aee8049..a019ba7 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -387,6 +387,275 @@ static __global__ void q4k_few_reduce_split_k_hip(
+ }
+ #endif // defined(GGML_USE_HIP)
+ 
++#if defined(GGML_USE_HIP)
++static __device__ __forceinline__ uint32_t float_to_bf16_rne_bits_hip(const float x) {
++    const uint32_t u = __float_as_uint(x);
++    const uint32_t rne = (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
++    const uint32_t special = (u & 0x007fffffu) ? ((u >> 16) | 0x0040u) : (u >> 16);
++    return ((u & 0x7f800000u) == 0x7f800000u) ? special : rne;
++}
++
++static __device__ __forceinline__ uint32_t pack2_bf16_rne_hip(const float a, const float b) {
++    return float_to_bf16_rne_bits_hip(a) | (float_to_bf16_rne_bits_hip(b) << 16);
++}
++
++static __global__ void f32_to_bf16_hip(
++        const float * __restrict__ src, __bf16 * __restrict__ dst,
++        const int ne0, const int ne1, const int s1) {
++    const int col4 = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
++    const int n0_4 = ne0 >> 2;
++    if (col4 >= n0_4) {
++        return;
++    }
++    for (int row = (int)blockIdx.y; row < ne1; row += (int)gridDim.y) {
++        const float4 v = *(const float4 *)(src + (int64_t)row * s1 + (col4 << 2));
++        const uint2 packed = make_uint2(pack2_bf16_rne_hip(v.x, v.y), pack2_bf16_rne_hip(v.z, v.w));
++        *(uint2 *)(dst + ((int64_t)row * n0_4 + col4) * 4) = packed;
++    }
++}
++
++#if defined(AMD_WMMA_256B_AVAILABLE)
++static __device__ __forceinline__ void get_q4k_sc_m_hip(
++        const uint32_t sc0, const uint32_t sc1, const uint32_t sc2,
++        const int sub, uint32_t & sc_u, uint32_t & m_u) {
++    if (sub < 4) {
++        sc_u = (sc0 >> (sub * 8)) & 63u;
++        m_u  = (sc1 >> (sub * 8)) & 63u;
++    } else {
++        const int b4 = sub - 4;
++        const uint32_t hi = (sc2 >> (b4 * 8)) & 255u;
++        sc_u = (hi & 0xFu) | (((sc0 >> (b4 * 8 + 6)) & 3u) << 4);
++        m_u  = (hi >> 4)   | (((sc1 >> (b4 * 8 + 6)) & 3u) << 4);
++    }
++}
++
++static __device__ __forceinline__ __attribute__((ext_vector_type(16))) __bf16 q4k_unpack16_bf16_hip(
++        const uint4 qq, const int sh, const float ds, const float mn) {
++    using vec16_t = __attribute__((ext_vector_type(16))) __bf16;
++    uint32_t w[8];
++    const uint32_t src[4] = {qq.x >> sh, qq.y >> sh, qq.z >> sh, qq.w >> sh};
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const uint32_t v = src[i];
++        w[i * 2 + 0] = pack2_bf16_rne_hip(fmaf(ds, (float)(v & 0xFu), mn), fmaf(ds, (float)((v >> 8) & 0xFu), mn));
++        w[i * 2 + 1] = pack2_bf16_rne_hip(fmaf(ds, (float)((v >> 16) & 0xFu), mn), fmaf(ds, (float)((v >> 24) & 0xFu), mn));
++    }
++    vec16_t r;
++    memcpy(&r, w, sizeof(r));
++    return r;
++}
++static __device__ __forceinline__ void store_vec16_lds16_hip(
++        __bf16 * dst, const __attribute__((ext_vector_type(16))) __bf16 v) {
++    uint4 p[2];
++    memcpy(p, &v, sizeof(p));
++    reinterpret_cast<uint4 *>(dst)[0] = p[0];
++    reinterpret_cast<uint4 *>(dst)[1] = p[1];
++}
++
++static __device__ __forceinline__ __attribute__((ext_vector_type(16))) __bf16 load_vec16_lds16_hip(
++        const __bf16 * src) {
++    using vec16_t = __attribute__((ext_vector_type(16))) __bf16;
++    uint4 p[2];
++    p[0] = reinterpret_cast<const uint4 *>(src)[0];
++    p[1] = reinterpret_cast<const uint4 *>(src)[1];
++    vec16_t v;
++    memcpy(&v, p, sizeof(v));
++    return v;
++}
++#endif // defined(AMD_WMMA_256B_AVAILABLE)
++
++// Double-buffered K_STEP=32 fused Q4_K x BF16 -> F32 WMMA kernel for RDNA3/RDNA3.5 prefill & mid-batch.
++// Uses BF16 to preserve the full FP32 exponent range (no overflow on large activations).
++// Double-buffering lets issue(step+1) and store(step+1, buf^1) run before step's WMMA on buf,
++// achieving 1 barrier per K_STEP=32 race-free without a second barrier between buffers.
++// Each 32-byte Q4_K nibble group is loaded once per pair of sub-blocks (lo/hi nibbles).
++template <int I, int J, int NW_I, int NW_J, int PAD, int SWZ>
++__launch_bounds__(NW_I * NW_J * 32, 1)
++static __global__ void mul_mat_q4_k_bf16_wmma_k32_db_hip(
++        const block_q4_K * __restrict__ W,
++        const __bf16 * __restrict__ Y,
++        float * __restrict__ C,
++        const int nrows_x,
++        const int ncols_y,
++        const int stride_row_x,
++        const int stride_col_dst,
++        const int k_dim) {
++#if defined(AMD_WMMA_256B_AVAILABLE)
++    using vec16_t = __attribute__((ext_vector_type(16))) __bf16;
++    using float8_t = __attribute__((ext_vector_type(8))) float;
++
++    constexpr int K_STEP = 32;
++    constexpr int NTHREADS = NW_I * NW_J * 32;
++    constexpr int TI = I / (NW_I * 16);
++    constexpr int TJ = J / (NW_J * 16);
++    constexpr int S = K_STEP + PAD;
++
++    alignas(16) __shared__ __bf16 sW[2][I * S];
++    alignas(16) __shared__ __bf16 sY[2][J * S];
++
++    const int nb = k_dim >> 8;
++    const int nsteps = nb * 8;
++    if (nsteps <= 0) {
++        return;
++    }
++
++    const int tid = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int lane16 = lane & 15;
++    const int halfw = lane >> 4;
++    const int wi = (warp / NW_J) * (TI * 16);
++    const int wj = (warp % NW_J) * (TJ * 16);
++
++    const int bid = (int)blockIdx.y * (int)gridDim.x + (int)blockIdx.x;
++    const int num_in_grp = SWZ * (int)gridDim.x;
++    const int gid = bid / num_in_grp;
++    const int first_n = gid * SWZ;
++    const int gsz = min((int)gridDim.y - first_n, SWZ);
++    const int bi = (first_n + (bid % gsz)) * I;
++    const int bj = ((bid % num_in_grp) / gsz) * J;
++
++    float8_t acc[TI][TJ];
++#pragma unroll
++    for (int a = 0; a < TI; ++a) {
++#pragma unroll
++        for (int b = 0; b < TJ; ++b) {
++            acc[a][b] = (float8_t){0, 0, 0, 0, 0, 0, 0, 0};
++        }
++    }
++
++    constexpr int W_IT = (I + NTHREADS - 1) / NTHREADS;
++    constexpr int Y_IT = (J * 4 + NTHREADS - 1) / NTHREADS;
++    const block_q4_K * w_ptr[W_IT];
++    int wr[W_IT], yr[Y_IT], yc[Y_IT];
++    const __bf16 * y_ptrs[Y_IT];
++#pragma unroll
++    for (int it = 0; it < W_IT; ++it) {
++        wr[it] = tid + it * NTHREADS;
++        w_ptr[it] = W + (int64_t)min(bi + min(wr[it], I - 1), nrows_x - 1) * stride_row_x;
++    }
++#pragma unroll
++    for (int it = 0; it < Y_IT; ++it) {
++        const int idx = tid + it * NTHREADS;
++        yr[it] = idx >> 2;
++        yc[it] = idx & 3;
++        y_ptrs[it] = Y + (int64_t)min(bj + min(yr[it], J - 1), ncols_y - 1) * k_dim + yc[it] * 8;
++    }
++
++    half2 dm_r[W_IT];
++    uint32_t sc0[W_IT], sc1[W_IT], sc2[W_IT];
++    uint4 wq0[W_IT], wq1[W_IT], yv[Y_IT];
++
++    auto load_blk = [&](const int b) {
++#pragma unroll
++        for (int it = 0; it < W_IT; ++it) {
++            if (wr[it] < I) {
++                const block_q4_K * blk = w_ptr[it] + b;
++                dm_r[it] = blk->dm;
++                const uint8_t * sc = blk->scales;
++                sc0[it] = *(const uint32_t *)(sc + 0);
++                sc1[it] = *(const uint32_t *)(sc + 4);
++                sc2[it] = *(const uint32_t *)(sc + 8);
++            }
++        }
++    };
++    auto issue = [&](const int step) {
++        const int b = step >> 3;
++        const int stp = step & 7;
++        const int koff = step * K_STEP;
++#pragma unroll
++        for (int it = 0; it < W_IT; ++it) {
++            if (wr[it] < I && ((stp & 1) == 0)) {
++                const block_q4_K * blk = w_ptr[it] + b;
++                wq0[it] = *(const uint4 *)(blk->qs + (stp >> 1) * 32);
++                wq1[it] = *(const uint4 *)(blk->qs + (stp >> 1) * 32 + 16);
++            }
++        }
++#pragma unroll
++        for (int it = 0; it < Y_IT; ++it) {
++            if (yr[it] < J) {
++                yv[it] = *(const uint4 *)(y_ptrs[it] + koff);
++            }
++        }
++    };
++    auto store = [&](const int step, const int buf) {
++        const int sub = step & 7;
++#pragma unroll
++        for (int it = 0; it < W_IT; ++it) {
++            if (wr[it] < I) {
++                uint32_t sc_u, m_u;
++                get_q4k_sc_m_hip(sc0[it], sc1[it], sc2[it], sub, sc_u, m_u);
++                const float ds = __low2float(dm_r[it]) * (float)sc_u;
++                const float mn = -__high2float(dm_r[it]) * (float)m_u;
++                const int sh = (sub & 1) * 4;
++                store_vec16_lds16_hip(sW[buf] + wr[it] * S + 0,  q4k_unpack16_bf16_hip(wq0[it], sh, ds, mn));
++                store_vec16_lds16_hip(sW[buf] + wr[it] * S + 16, q4k_unpack16_bf16_hip(wq1[it], sh, ds, mn));
++            }
++        }
++#pragma unroll
++        for (int it = 0; it < Y_IT; ++it) {
++            if (yr[it] < J) {
++                *reinterpret_cast<uint4 *>(sY[buf] + yr[it] * S + yc[it] * 8) = yv[it];
++            }
++        }
++    };
++
++    load_blk(0);
++    issue(0);
++    store(0, 0);
++    __syncthreads();
++    for (int step = 0; step < nsteps; ++step) {
++        const int buf = step & 1;
++        if (step + 1 < nsteps) {
++            if (((step + 1) & 7) == 0) {
++                load_blk((step + 1) >> 3);
++            }
++            issue(step + 1);
++            store(step + 1, buf ^ 1);
++        }
++#pragma unroll
++        for (int kk = 0; kk < K_STEP; kk += 16) {
++            vec16_t ar[TI];
++#pragma unroll
++            for (int a = 0; a < TI; ++a) {
++                ar[a] = load_vec16_lds16_hip(sW[buf] + (wi + a * 16 + lane16) * S + kk);
++            }
++#pragma unroll
++            for (int b = 0; b < TJ; ++b) {
++                const vec16_t br = load_vec16_lds16_hip(sY[buf] + (wj + b * 16 + lane16) * S + kk);
++#pragma unroll
++                for (int a = 0; a < TI; ++a) {
++                    acc[a][b] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ar[a], br, acc[a][b]);
++                }
++            }
++        }
++        if (step + 1 < nsteps) {
++            __syncthreads();
++        }
++    }
++
++#pragma unroll
++    for (int b = 0; b < TJ; ++b) {
++        const int j = bj + wj + b * 16 + lane16;
++        if (j < ncols_y) {
++#pragma unroll
++            for (int a = 0; a < TI; ++a) {
++#pragma unroll
++                for (int l = 0; l < 8; ++l) {
++                    const int i = bi + wi + a * 16 + 2 * l + halfw;
++                    if (i < nrows_x) {
++                        C[(int64_t)j * stride_col_dst + i] = acc[a][b][l];
++                    }
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(W, Y, C, nrows_x, ncols_y, stride_row_x, stride_col_dst, k_dim);
++    NO_DEVICE_CODE;
++#endif // defined(AMD_WMMA_256B_AVAILABLE)
++}
++#endif // defined(GGML_USE_HIP)
+ void ggml_cuda_mul_mat_q(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+         const ggml_cuda_mm_fusion_args_host * fusion) {
+@@ -492,6 +761,35 @@ void ggml_cuda_mul_mat_q(
+     const size_t src1_q8_1_padding = ((J_best * sizeof(block_q8_1_mmq) + src1_load_chunk_size - 1) / src1_load_chunk_size)
+         * src1_load_chunk_size;
+ 
++#if defined(GGML_USE_HIP)
++    if (!ids && src0->type == GGML_TYPE_Q4_K && src1->type == GGML_TYPE_F32 && fusion == nullptr &&
++        ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
++        ne00 > 0 && ne01 > 0 && ne10 == ne00 && ne00 % QK_K == 0 && ne11 >= 48 && ne1 == ne11 &&
++        GGML_CUDA_CC_IS_RDNA3(cc) && smpbo >= 30720) {
++        const int64_t s11 = src1->nb[1] / ts_src1;
++        const bool src1_aligned = (reinterpret_cast<uintptr_t>(src1_d) % 16) == 0;
++        const bool src0_aligned = (reinterpret_cast<uintptr_t>(src0_d) % 16) == 0;
++        if (s11 % 4 == 0 && src1_aligned && src0_aligned) {
++            ggml_cuda_pool_alloc<__bf16> src1_bf16(ctx.pool(), (size_t)ne11 * ne10);
++            const int n0_4 = (int)(ne10 >> 2);
++            const dim3 cgrid((n0_4 + 255) / 256, (unsigned int)std::min<int64_t>(ne11, 65535), 1);
++            f32_to_bf16_hip<<<cgrid, 256, 0, stream>>>(src1_d, src1_bf16.ptr, (int)ne10, (int)ne11, (int)s11);
++            if (ne11 >= 224 && ne01 >= 1024 && smpbo >= 61440) {
++                const dim3 grid((ne11 + 127) / 128, (ne01 + 255) / 256, 1);
++                mul_mat_q4_k_bf16_wmma_k32_db_hip<256, 128, 4, 4, 8, 4><<<grid, 512, 0, stream>>>(
++                    (const block_q4_K *)src0_d, src1_bf16.ptr, dst_d,
++                    (int)ne01, (int)ne11, (int)s01, (int)s1, (int)ne10);
++            } else if (smpbo >= 30720) {
++                const dim3 grid((ne11 + 63) / 64, (ne01 + 127) / 128, 1);
++                mul_mat_q4_k_bf16_wmma_k32_db_hip<128, 64, 4, 2, 8, 4><<<grid, 256, 0, stream>>>(
++                    (const block_q4_K *)src0_d, src1_bf16.ptr, dst_d,
++                    (int)ne01, (int)ne11, (int)s01, (int)s1, (int)ne10);
++            }
++            CUDA_CHECK(cudaGetLastError());
++            return;
++        }
++    }
++#endif // defined(GGML_USE_HIP)
+     if (!ids) {
+         const int ntj = (ne1 + J_best - 1) / J_best;
+ 
