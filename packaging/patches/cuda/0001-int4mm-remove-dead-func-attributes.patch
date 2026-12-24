@@ -1,0 +1,24 @@
+# Remove dead cudaFuncGetAttributes call from int4mm launch path
+#
+# launch_tinygemm_kernel calls cudaFuncGetAttributes(&funcAttr, func) after
+# every kernel launch and never reads funcAttr. Remove the unused query while
+# preserving kernel launch checks and exact FP32 accumulation order.
+#
+diff --git a/backends/cuda/runtime/shims/int4mm.cuh b/backends/cuda/runtime/shims/int4mm.cuh
+index f23f5de..412bb17 100644
+--- a/backends/cuda/runtime/shims/int4mm.cuh
++++ b/backends/cuda/runtime/shims/int4mm.cuh
+@@ -1018,13 +1018,6 @@ void launch_tinygemm_kernel(
+       kTiles);
+ 
+   ET_CUDA_KERNEL_LAUNCH_CHECK();
+-
+-  cudaFuncAttributes funcAttr;
+-#if defined(USE_ROCM)
+-  ET_CUDA_CHECK(cudaFuncGetAttributes(&funcAttr, (void *)func));
+-#else
+-  ET_CUDA_CHECK(cudaFuncGetAttributes(&funcAttr, func));
+-#endif
+ }
+ 
+ /*
