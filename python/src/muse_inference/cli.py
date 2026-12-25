@@ -154,6 +154,17 @@ by the client on each request.""",
         help=f"Cache the first prompt per session or every turn (default: {default_value('prefix_checkpoint_prompt_end')}; requires prefix caching)",
     )
     command.add_argument(
+        "--evict-idle-sessions", action="store_true",
+        help="Evict least recently used idle sessions when session slots are exhausted; "
+        "clients must send complete history (default: off; enable for agent clients that "
+        "start new conversations without releasing old sessions)",
+    )
+    command.add_argument(
+        "--queue-requests", action="store_true",
+        help="Queue chat requests that exceed --concurrency instead of rejecting them "
+        "(default: off; enable for agent clients that retry while requests wait)",
+    )
+    command.add_argument(
         "--dflash", action=argparse.BooleanOptionalAction, default=None,
         help=f"Speculative decoding; requires a matching model (default: selected model's mode, otherwise {dflash_mode} "
         "for a .pte; a .ptn uses it when a draft is set or found next to the model)",
@@ -357,7 +368,12 @@ def main(argv: list[str] | None = None) -> int:
             from .launch import launch_agent
 
             return launch_agent(model, settings, target)
-        serve(model, settings)
+        serve(
+            model,
+            settings,
+            evict_idle_sessions=args.evict_idle_sessions,
+            queue_requests=args.queue_requests,
+        )
         return 0
     except KeyboardInterrupt:
         return 130
