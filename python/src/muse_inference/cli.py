@@ -155,14 +155,15 @@ by the client on each request.""",
     )
     command.add_argument(
         "--evict-idle-sessions", action="store_true",
-        help="Evict least recently used idle sessions when session slots are exhausted; "
-        "clients must send complete history (default: off; enable for agent clients that "
-        "start new conversations without releasing old sessions)",
+        help="Evict an idle session when session slots are exhausted instead of rejecting "
+        "the request; the evicted session loses its cached history, so its client must "
+        "resend it (default: off; for agent clients that start new conversations "
+        "without releasing old sessions)",
     )
     command.add_argument(
         "--queue-requests", action="store_true",
         help="Queue chat requests that exceed --concurrency instead of rejecting them "
-        "(default: off; enable for agent clients that retry while requests wait)",
+        "(default: off)",
     )
     command.add_argument(
         "--dflash", action=argparse.BooleanOptionalAction, default=None,
