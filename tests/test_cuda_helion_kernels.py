@@ -36,7 +36,7 @@ def test_serve_cuda_prefill_kernels(tmp_path, monkeypatch, config, flag, expecte
 
     workers = []
 
-    def serve(path, settings):
+    def serve(path, settings, **_):
         assert path == model
         options = glimmer.server_options(path, settings)
         assert options[options.index("--backend") + 1] == "cuda"
