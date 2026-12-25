@@ -100,6 +100,19 @@ def test_valid_override_repairs_invalid_default_before_validation(tmp_path, monk
     assert serve.call_args.args[1].port == 8001
 
 
+def test_serve_exposes_session_capacity_flags(tmp_path, monkeypatch):
+    from muse_inference import runtime
+
+    model = tmp_path / "model.pte"
+    model.touch()
+    serve = Mock()
+    monkeypatch.setattr(runtime, "serve", serve)
+    assert main(["serve", "--model", str(model)]) == 0
+    assert serve.call_args.kwargs == {"evict_idle_sessions": False, "queue_requests": False}
+    assert main(["serve", "--model", str(model), "--evict-idle-sessions", "--queue-requests"]) == 0
+    assert serve.call_args.kwargs == {"evict_idle_sessions": True, "queue_requests": True}
+
+
 def test_occupied_port_fails_before_loading_native_runtime(tmp_path, monkeypatch, capsys):
     from muse_inference import runtime
 
