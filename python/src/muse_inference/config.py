@@ -23,6 +23,7 @@ class Settings(BaseModel):
     tokenizer: str
     worker: str = Field(pattern=r"^[a-zA-Z0-9_-]+$")
     tool_parser: str
+    preserve_tool_names: bool = False
     reasoning_efforts: list[ReasoningEffort]
     host: str
     port: int = Field(ge=1, le=65535)

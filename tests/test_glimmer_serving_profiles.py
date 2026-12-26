@@ -60,8 +60,8 @@ for line in sys.stdin:
         model.touch()
         model.with_name("aoti_cuda_blob.ptd").touch()  # Real CLI path validation on Linux.
 
-        def build(tokenizer):
-            settings = load_settings({"tokenizer": str(tokenizer), "worker": worker.name})
+        def build(tokenizer, *, config=None):
+            settings = load_settings({"tokenizer": str(tokenizer), "worker": worker.name}, config)
             return TestClient(
                 glimmer.build_app(model, settings, api_dialect="openai", evict_idle_sessions=False)
             )
@@ -100,6 +100,24 @@ def test_bundled_1_0_preserves_serving_template_and_efforts(app_for):
         assert strengths(prompt) == ["high"]
         assert strengths(worker_prompt(client, reasoning={"effort": "low"})) == ["low"]
         assert post(client, reasoning_effort="xhigh").status_code == 400
+
+
+@pytest.mark.parametrize("preserve", [None, False, True], ids=["default", "false", "true"])
+def test_bundled_1_5_tool_names_from_toml(app_for, tmp_path, preserve):
+    config = tmp_path / "serve.toml"
+    if preserve is not None:
+        config.write_text(f"preserve_tool_names = {str(preserve).lower()}\n")
+    name = "mcp__server__mail_read"
+    tool = {"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}
+    call = {"id": "call1", "type": "function", "function": {"name": name, "arguments": "{}"}}
+    messages = [USER, {"role": "assistant", "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": "call1", "content": "done"}]
+    with app_for(CURRENT, config=config if preserve is not None else None) as client:
+        prompt = worker_prompt(client, messages=messages, tools=[tool])
+    rendered = name if preserve else f"{name}.{name}"
+    assert f'"name": "{rendered}"' in prompt
+    assert f'<atem:invoke name="{rendered}">' in prompt
+    assert f'<tool_output name="{rendered}">' in prompt
 
 
 def test_bundled_1_5_default(current):

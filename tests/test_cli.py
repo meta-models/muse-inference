@@ -258,6 +258,8 @@ def test_tokenizer_override_with_selected_model_starts_own_script_server(tmp_pat
         (["--native-kv-storage", "q4_1"], None),
         (["--native-vision-ptn", "/models/vision.ptn"], None),
         ([], 'kv_storage = "q4_gs32_zpf16"\n'),
+        ([], "preserve_tool_names = true\n"),
+        ([], "preserve_tool_names = false\n"),
         ([], "[backends.metal]\nhelion_attention = false\n[backends.cuda]\nhelion_kernels = false\n"),
     ],
 )
