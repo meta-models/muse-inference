@@ -24,10 +24,10 @@ MACHINE = platform.machine()
 TAG = f"manylinux_2_28_{MACHINE}"
 IMAGE = f"quay.io/pypa/{TAG}"
 # Portable CUDA architectures per host: x86-64 data-center and RTX GPUs; on aarch64, GH200 (9.0),
-# GB200/GB300 (10.0), Jetson Thor (11.0) and DGX Spark (12.1). The +PTX entry covers newer GPUs.
+# GB200 (10.0), GB300 (10.3), Jetson Thor (11.0) and DGX Spark (12.1). The +PTX entry covers newer GPUs.
 CUDA_ARCHITECTURES = {
     "x86_64": "8.0 8.6 8.9 9.0 10.0 12.0+PTX",
-    "aarch64": "9.0 10.0 11.0 12.1+PTX",
+    "aarch64": "9.0 10.0 10.3 11.0 12.1+PTX",
 }
 
 

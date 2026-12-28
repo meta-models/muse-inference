@@ -6,6 +6,8 @@
 import hashlib
 import importlib
 import os
+import runpy
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -1314,6 +1316,47 @@ def test_linux_aarch64_refuses_the_nvfp4_export_on_other_gpus(hub, monkeypatch, 
     assert f"{variant} does not support SM{sm} ({mismatch})" in capsys.readouterr().err
     download.snapshot_download.assert_not_called()
     hub.api.model_info.assert_not_called()
+
+
+@pytest.mark.parametrize("machine,sm,args,exports,option", [
+    # GB300 and GH200 run the aarch64 wheel, but no published export has a library for them.
+    ("aarch64", 103, ["glimmer"], True, ""),
+    ("aarch64", 90, ["glimmer", "--variant", "cuda-nvfp4-text-vision"], True, ""),
+    ("aarch64", 103, ["glimmer", "--variant", "cuda-int4-text"], True, ""),
+    ("aarch64", 121, ["1.0"], True, " --tokenizer tokenizers/glimmer_1_0"),
+    # Another published export runs on the GPU.
+    ("aarch64", 121, ["glimmer", "--variant", "cuda-int4-text"], False, ""),
+    ("x86_64", 130, ["glimmer"], False, ""),
+    ("x86_64", 90, ["glimmer", "--variant", "metal-int4-text"], False, ""),
+    # The wheel itself does not support the GPU.
+    ("aarch64", 87, ["glimmer"], False, ""),
+    ("x86_64", 75, ["glimmer"], False, ""),
+])
+def test_pull_explains_local_export_when_no_published_export_runs_on_the_gpu(
+    hub, monkeypatch, capsys, machine, sm, args, exports, option,
+):
+    monkeypatch.setattr(download.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(download.platform, "machine", lambda: machine)
+    monkeypatch.setattr(download, "installed_backend", lambda: "cuda")
+    probe = Mock(return_value=sm)
+    monkeypatch.setattr(download, "cuda_sm", probe)
+    assert main(["pull", *args]) == 1
+    error = capsys.readouterr().err
+    assert (download.EXPORT_GUIDE in error) is exports
+    assert (f"muse-inference serve --model /path/to/model.pte{option} (add --no-dflash" in error) is exports
+    probe.assert_called_once_with()
+    download.snapshot_download.assert_not_called()
+    hub.api.model_info.assert_not_called()
+
+
+def test_cuda_platforms_match_the_oldest_gpu_each_wheel_is_built_for():
+    root = Path(__file__).resolve().parents[1]
+    parse = runpy.run_path(str(root / "packaging/linux.py"))["parse_cuda_architectures"]
+    lists = runpy.run_path(str(root / "packaging/build_manylinux.py"))["CUDA_ARCHITECTURES"]
+    assert download.CUDA_PLATFORMS == {
+        f"linux-{machine}": min(int(arch.removeprefix("sm_")) for arch in parse(spec)[0])
+        for machine, spec in lists.items()
+    }
 
 
 def test_cuda_catalog_refuses_inverted_sm_bounds():

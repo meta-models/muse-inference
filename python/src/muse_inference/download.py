@@ -89,8 +89,10 @@ def cuda_sm() -> int | None:
         return None
 
 
-# Linux hosts whose CUDA exports may set device-specific selection or compatibility rules.
-CUDA_PLATFORMS = frozenset({"linux-x86_64", "linux-aarch64"})
+# Linux hosts whose CUDA exports may set device-specific selection or compatibility rules,
+# with the oldest SM their wheel is built for.
+CUDA_PLATFORMS = {"linux-x86_64": 80, "linux-aarch64": 90}
+EXPORT_GUIDE = "https://github.com/pytorch/executorch/tree/main/examples/models/muse-glimmer#readme"
 
 
 def _cuda_variants(model: ModelVersion, target: str, engines: set[str]) -> dict[str, ModelSource]:
@@ -121,6 +123,28 @@ def _variant_for_device(
         if source.prefer_from_sm is not None and source.prefer_from_sm <= sm
     )
     return max(choices, default=(0, default))[1], sm
+
+
+def _export_hint(model: ModelVersion, target: str, engines: set[str], sm: int | None) -> str:
+    """How to run a model on a GPU the CUDA worker supports but no catalog export does."""
+    oldest = CUDA_PLATFORMS.get(target)
+    if oldest is None or "pte" not in engines:
+        return ""
+    if sm is None:
+        sm = cuda_sm()
+    if sm is not None and sm < oldest:
+        return ""
+    sources = [locations[target] for locations in model.variants.values() if target in locations]
+    if any(source.runs_on() in engines and not source.sm_mismatch(sm) for source in sources):
+        return ""
+    # serve assumes Glimmer 1.5's tokenizer for a local model.
+    tokenizer = model.serving.tokenizer
+    option = f" --tokenizer {tokenizer}" if tokenizer not in (None, "tokenizers/glimmer_1_5") else ""
+    return (
+        f" No prebuilt export of this model supports this GPU yet. To export one on this machine, follow {EXPORT_GUIDE} "
+        f"and then run muse-inference serve --model /path/to/model.pte{option} "
+        "(add --no-dflash if you export without a DFlash draft)."
+    )
 
 
 def unservable(version: str, variant: str, target: str, engine: str) -> str:
@@ -165,7 +189,7 @@ def _model_source(
             raise ValueError(f"No default variant for {target}. Choose one with --variant.")
         raise ValueError(
             f"Model version {version!r} is not supported on this platform ({target}). "
-            f"Supported platforms: {', '.join(sorted(supported))}."
+            f"Supported platforms: {', '.join(sorted(supported))}.{_export_hint(model, target, engines, sm)}"
         )
     if variant not in model.variants:
         raise ValueError(
@@ -176,7 +200,7 @@ def _model_source(
     if target not in sources:
         raise ValueError(
             f"Model version {version!r} variant {variant!r} is not supported on this platform ({target}). "
-            f"Supported platforms: {', '.join(sorted(sources))}."
+            f"Supported platforms: {', '.join(sorted(sources))}.{_export_hint(model, target, engines, sm)}"
         )
     source = sources[target]
     engine = source.engine or engine_of(source.files, source.vision)
@@ -186,7 +210,7 @@ def _model_source(
         raise ValueError(unservable(version, variant, target, engine))
     if mismatch := source.sm_mismatch(sm):
         fallback = model.default_for(target, engines)
-        hint = ""
+        hint = _export_hint(model, target, engines, sm)
         alternative = model.variants.get(fallback, {}).get(target) if fallback else None
         if alternative and fallback != variant and not alternative.sm_mismatch(sm):
             hint = f" Run muse-inference pull {requested_name} --variant {fallback}."

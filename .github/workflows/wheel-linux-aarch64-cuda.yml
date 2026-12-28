@@ -32,4 +32,4 @@ jobs:
       model-path: ${{ inputs.model-path }}
       platform: linux-aarch64-cuda-13_2
       wheel-platform: manylinux_2_34_aarch64
-      cuda-architectures: 9.0 10.0 11.0 12.1+PTX
+      cuda-architectures: 9.0 10.0 10.3 11.0 12.1+PTX
