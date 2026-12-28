@@ -44,11 +44,29 @@ def app_for(tmp_path_factory):
             f"#!{sys.executable}\n"
             + """
 import json, sys
+capacity = int(next(arg.split("=", 1)[1] for arg in sys.argv[1:] if arg.startswith("--max_sessions=")))
+sessions = set()
 print(json.dumps({"ready": True, "multiplexed": True}), flush=True)
 for line in sys.stdin:
     request = json.loads(line)
+    if request["op"] == "close":
+        session_id = request["session_id"]
+        existed = session_id in sessions
+        sessions.discard(session_id)
+        print(json.dumps({"request_id": request["request_id"], "closed": True, "existed": existed}), flush=True)
+        continue
     assert request["op"] == "generate"
     rid = request["request_id"]
+    session_id = request.get("session_id")
+    if session_id is not None and session_id not in sessions and len(sessions) >= capacity:
+        print(json.dumps({
+            "request_id": rid,
+            "error": "session capacity exhausted",
+            "code": "session_capacity_exhausted",
+        }), flush=True)
+        continue
+    if session_id is not None:
+        sessions.add(session_id)
     print(json.dumps({"request_id": rid, "token": request["prompt"].encode().hex()}))
     print(json.dumps({"request_id": rid, "done": True, "finish_reason": "stop"}), flush=True)
 """
@@ -60,10 +78,18 @@ for line in sys.stdin:
         model.touch()
         model.with_name("aoti_cuda_blob.ptd").touch()  # Real CLI path validation on Linux.
 
-        def build(tokenizer, *, config=None):
-            settings = load_settings({"tokenizer": str(tokenizer), "worker": worker.name}, config)
+        def build(tokenizer, *, config=None, concurrency=None, evict_idle_sessions=False):
+            settings = load_settings(
+                {"tokenizer": str(tokenizer), "worker": worker.name, "concurrency": concurrency},
+                config,
+            )
             return TestClient(
-                glimmer.build_app(model, settings, api_dialect="openai", evict_idle_sessions=False)
+                glimmer.build_app(
+                    model,
+                    settings,
+                    api_dialect="openai",
+                    evict_idle_sessions=evict_idle_sessions,
+                )
             )
 
         yield build
@@ -75,8 +101,12 @@ def current(app_for):
         yield client
 
 
-def post(client, messages=None, **options):
-    return client.post("/v1/chat/completions", json={"messages": messages or [USER], **options})
+def post(client, messages=None, *, headers=None, **options):
+    return client.post(
+        "/v1/chat/completions",
+        headers=headers,
+        json={"messages": messages or [USER], **options},
+    )
 
 
 def worker_prompt(client, **options):
@@ -122,6 +152,14 @@ def test_bundled_1_5_tool_names_from_toml(app_for, tmp_path, preserve):
 
 def test_bundled_1_5_default(current):
     assert strengths(worker_prompt(current)) == ["512"]
+
+
+def test_http_evicts_idle_sessions_without_request_queue(app_for):
+    # This exercises the production app directly, without runtime.QueuedRequests.
+    with app_for(CURRENT, concurrency=1, evict_idle_sessions=True) as client:
+        for headers in ({"x-session-affinity": "A"}, {"x-session-affinity": "B"}, {}):
+            response = post(client, headers=headers)
+            assert response.status_code == 200, response.text
 
 
 @pytest.mark.parametrize(
