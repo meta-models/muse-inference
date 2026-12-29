@@ -334,6 +334,8 @@ def server_options(model: Path, settings: Settings) -> list[str]:
         "--port",
         str(settings.port),
     ]
+    if settings.preserve_tool_names:
+        options.append("--preserve-tool-names")
     if settings.prefix_cache_entries > 0 and settings.prefix_checkpoint_prompt_end == "every":
         options.extend(["--prefix-checkpoint-prompt-end", "every"])
     options.extend(default_max_tokens_options(settings))

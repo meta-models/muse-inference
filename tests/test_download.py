@@ -6,6 +6,8 @@
 import hashlib
 import importlib
 import os
+import runpy
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -1232,7 +1234,7 @@ def test_cuda_glimmer_recommends_pulls_and_serves_the_device_variant(hub, publis
     assert model == hub.snapshot / names[0]
     assert settings.model_id == "glimmer_1_5" and settings.tokenizer == "tokenizers/glimmer_1_5"
     assert settings.dflash and settings.dflash_n_draft == 15
-    assert settings.context == (876544 if expected == "nvfp4" else 1048560)
+    assert settings.context == 1048560
     options = runtime.server_options(model, settings)
     assert options[options.index("--data-path") + 1] == str(hub.snapshot / names[1])
 
@@ -1270,6 +1272,92 @@ def test_cuda_minimum_sm_applies_to_pulls_and_listing(hub, monkeypatch, capsys, 
         assert f"cuda-int4-text [unsupported on SM{sm}]" in listing and "[recommended]" not in listing
     else:
         assert "cuda-int4-text [recommended]" in listing
+
+
+
+@pytest.mark.parametrize("sm", [None, 121])
+def test_dgx_spark_recommends_pulls_and_serves_the_merged_nvfp4_export(hub, publish_snapshot, monkeypatch, capsys, sm):
+    monkeypatch.setattr(download.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(download.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(download, "installed_backend", lambda: "cuda")
+    monkeypatch.setattr(download, "cuda_sm", lambda: sm)
+    variant = "cuda-nvfp4-text"
+    assert main(["pull", "glimmer", "--list"]) == 0
+    listing = capsys.readouterr().out
+    assert listing.count("[recommended]") == 1 and f"{variant} [recommended]" in listing
+    assert "cuda-nvfp4-text-vision" in listing
+    # The INT4 exports' AOTI libraries are x86-64 code only.
+    assert "cuda-int4-text" not in listing
+
+    source = download._model_source("1.5")
+    x86 = download.load_catalog().models["glimmer_1_5"].variants[variant]["linux-x86_64"]
+    # One merged export serves both hosts; each lists the SM its own library targets.
+    assert (source.directory, source.files) == (x86.directory, x86.files) == (variant, ["model.pte", "aoti_cuda_blob.ptd"])
+    assert (source.min_sm, source.max_sm) == (121, 121) and (x86.min_sm, x86.max_sm) == (120, 120)
+    names = [f"{variant}/{file}" for file in source.files]
+    publish_snapshot(*names)
+    assert main(["pull", "glimmer"]) == 0
+    assert_snapshot_pull(hub, source, names)
+    serve = Mock()
+    monkeypatch.setattr(runtime, "serve", serve)
+    assert main(["serve"]) == 0
+    model, settings = serve.call_args.args
+    assert model == hub.snapshot / names[0]
+    assert settings.dflash and settings.dflash_n_draft == 15 and settings.context == 1048560
+
+
+@pytest.mark.parametrize("sm,mismatch", [(90, "minimum SM121"), (130, "maximum SM121")])
+@pytest.mark.parametrize("variant", ["cuda-nvfp4-text", "cuda-nvfp4-text-vision"])
+def test_linux_aarch64_refuses_the_nvfp4_export_on_other_gpus(hub, monkeypatch, capsys, sm, mismatch, variant):
+    monkeypatch.setattr(download.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(download.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(download, "installed_backend", lambda: "cuda")
+    monkeypatch.setattr(download, "cuda_sm", lambda: sm)
+    assert main(["pull", "glimmer", "--variant", variant]) == 1
+    assert f"{variant} does not support SM{sm} ({mismatch})" in capsys.readouterr().err
+    download.snapshot_download.assert_not_called()
+    hub.api.model_info.assert_not_called()
+
+
+@pytest.mark.parametrize("machine,sm,args,exports,option", [
+    # GB300 and GH200 run the aarch64 wheel, but no published export has a library for them.
+    ("aarch64", 103, ["glimmer"], True, ""),
+    ("aarch64", 90, ["glimmer", "--variant", "cuda-nvfp4-text-vision"], True, ""),
+    ("aarch64", 103, ["glimmer", "--variant", "cuda-int4-text"], True, ""),
+    ("aarch64", 121, ["1.0"], True, " --tokenizer tokenizers/glimmer_1_0"),
+    # Another published export runs on the GPU.
+    ("aarch64", 121, ["glimmer", "--variant", "cuda-int4-text"], False, ""),
+    ("x86_64", 130, ["glimmer"], False, ""),
+    ("x86_64", 90, ["glimmer", "--variant", "metal-int4-text"], False, ""),
+    # The wheel itself does not support the GPU.
+    ("aarch64", 87, ["glimmer"], False, ""),
+    ("x86_64", 75, ["glimmer"], False, ""),
+])
+def test_pull_explains_local_export_when_no_published_export_runs_on_the_gpu(
+    hub, monkeypatch, capsys, machine, sm, args, exports, option,
+):
+    monkeypatch.setattr(download.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(download.platform, "machine", lambda: machine)
+    monkeypatch.setattr(download, "installed_backend", lambda: "cuda")
+    probe = Mock(return_value=sm)
+    monkeypatch.setattr(download, "cuda_sm", probe)
+    assert main(["pull", *args]) == 1
+    error = capsys.readouterr().err
+    assert (download.EXPORT_GUIDE in error) is exports
+    assert (f"muse-inference serve --model /path/to/model.pte{option} (add --no-dflash" in error) is exports
+    probe.assert_called_once_with()
+    download.snapshot_download.assert_not_called()
+    hub.api.model_info.assert_not_called()
+
+
+def test_cuda_platforms_match_the_oldest_gpu_each_wheel_is_built_for():
+    root = Path(__file__).resolve().parents[1]
+    parse = runpy.run_path(str(root / "packaging/linux.py"))["parse_cuda_architectures"]
+    lists = runpy.run_path(str(root / "packaging/build_manylinux.py"))["CUDA_ARCHITECTURES"]
+    assert download.CUDA_PLATFORMS == {
+        f"linux-{machine}": min(int(arch.removeprefix("sm_")) for arch in parse(spec)[0])
+        for machine, spec in lists.items()
+    }
 
 
 def test_cuda_catalog_refuses_inverted_sm_bounds():
@@ -1447,7 +1535,7 @@ def test_metal_glimmer_pulls_and_serves_the_1_5_snapshot(hub, publish_snapshot, 
     ("metal-int4-text-vision", None, 1048576),
     ("cuda-int4-text-vision", 80, 1048560),
     ("cuda-int4-text-vision", 120, 1048560),
-    ("cuda-nvfp4-text-vision", 120, 876544),
+    ("cuda-nvfp4-text-vision", 120, 1048560),
 ])
 def test_1_5_vision_variant_pulls_sidecars_and_serves_offline(
     hub, publish_snapshot, monkeypatch, vision_pte, variant, sm, context,

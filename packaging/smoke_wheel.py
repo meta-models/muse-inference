@@ -79,7 +79,7 @@ def smoke_command(url: str, output: Path, budget_scale: int = 1) -> list[str]:
 
 
 def run(output: Path, model: Path, native_device: str | None = None, tokenizer: str | None = None,
-        budget_scale: int = 1, *, model_format: str) -> None:
+        budget_scale: int = 1, *, model_format: str, no_dflash: bool = False) -> None:
     import muse_inference
 
     model = check_model(model, model_format)
@@ -109,7 +109,8 @@ def run(output: Path, model: Path, native_device: str | None = None, tokenizer: 
                  "--context", "4096", "--concurrency", "4", "--prefix-cache-entries", "8",
                  "--prefix-checkpoint-prompt-end", "every",
                  *(["--native-device", native_device] if native_device else []),
-                 *(["--tokenizer", tokenizer] if tokenizer else [])],
+                 *(["--tokenizer", tokenizer] if tokenizer else []),
+                 *(["--no-dflash"] if no_dflash else [])],
                 cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
@@ -166,6 +167,8 @@ def main(argv: list[str] | None = None) -> None:
                         help="bundled tokenizer profile for a model other than the default, e.g. tokenizers/glimmer_1_0")
     parser.add_argument("--token-budget-scale", type=positive_int, default=1,
                         help="multiply each smoke turn's token budget above 1, for models that reason longer")
+    parser.add_argument("--no-dflash", action="store_true",
+                        help="serve without DFlash, for a solo export that has no DFlash program")
     args = parser.parse_args(argv)
     if args.check_model_only:
         try:
@@ -178,7 +181,8 @@ def main(argv: list[str] | None = None) -> None:
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, interrupt)
-    run(args.output, args.model, args.native_device, args.tokenizer, args.token_budget_scale, model_format=f".{args.format}")
+    run(args.output, args.model, args.native_device, args.tokenizer, args.token_budget_scale,
+        model_format=f".{args.format}", no_dflash=args.no_dflash)
 
 
 if __name__ == "__main__":

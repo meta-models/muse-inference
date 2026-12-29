@@ -17,7 +17,7 @@ CLIENTS = ("muse", "pi", "omp", "hermes", "opencode", "open-webui")
 UNADVERTISED_SETTINGS = frozenset({
     "tokenizer", "kv_storage", "helion_kernels", "helion_attention", "device_optimized_linears", "native_device",
     "native_dflash_on_cpu", "dflash_draft", "native_dflash_stats", "native_dflash_max_verify_rows",
-    "native_cpu_threads", "native_kv_storage", "native_vision_ptn", "default_max_tokens",
+    "native_cpu_threads", "native_kv_storage", "native_vision_ptn", "default_max_tokens", "preserve_tool_names",
 })
 
 
@@ -59,8 +59,9 @@ Run muse-inference pull --help or muse-inference serve --help for options.""",
         "pull", help="Download or select a model", allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Select the model for the next serve. Complete downloads are reused offline.\n"
-        "Glimmer 1.5 uses NVFP4 on SM120 and INT4 on SM80 through SM119. On SM121 or newer,\n"
-        "pass --variant cuda-int4-text. ROCm uses native INT4 with vision and DFlash2.\n"
+        "Glimmer 1.5 uses NVFP4 on SM120 and INT4 on SM80 through SM119. On SM121 or newer x86-64\n"
+        "GPUs, pass --variant cuda-int4-text. DGX Spark (Linux aarch64, SM121) uses NVFP4.\n"
+        "ROCm uses native INT4 with vision and DFlash2.\n"
         "A running server keeps its current model until restarted.",
         epilog="""Examples:
   muse-inference pull --list
@@ -152,6 +153,18 @@ by the client on each request.""",
         "--prefix-checkpoint-prompt-end",
         choices=["initial", "every"],
         help=f"Cache the first prompt per session or every turn (default: {default_value('prefix_checkpoint_prompt_end')}; requires prefix caching)",
+    )
+    command.add_argument(
+        "--evict-idle-sessions", action="store_true",
+        help="Evict an idle session when session slots are exhausted instead of rejecting "
+        "the request; the evicted session loses its cached history, so its client must "
+        "resend it (default: off; for agent clients that start new conversations "
+        "without releasing old sessions)",
+    )
+    command.add_argument(
+        "--queue-requests", action="store_true",
+        help="Queue chat requests that exceed --concurrency instead of rejecting them "
+        "(default: off)",
     )
     command.add_argument(
         "--dflash", action=argparse.BooleanOptionalAction, default=None,
@@ -357,7 +370,12 @@ def main(argv: list[str] | None = None) -> int:
             from .launch import launch_agent
 
             return launch_agent(model, settings, target)
-        serve(model, settings)
+        serve(
+            model,
+            settings,
+            evict_idle_sessions=args.evict_idle_sessions,
+            queue_requests=args.queue_requests,
+        )
         return 0
     except KeyboardInterrupt:
         return 130

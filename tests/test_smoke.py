@@ -51,8 +51,8 @@ def test_wheel_smoke_passes_snapshot_filename_to_server(tmp_path, monkeypatch):
 
 
 def test_cuda_release_smoke_serves_a_solo_export_without_dflash(tmp_path, monkeypatch):
-    """The CUDA release smoke serves a local solo .pte with the serving defaults; that export has no
-    DFlash program, so the worker must not be asked for DFlash."""
+    """The CUDA release smoke serves a local solo .pte with --no-dflash; that export has no DFlash
+    program, so the worker must not be asked for DFlash."""
     import platform
     from unittest.mock import Mock
 
@@ -74,8 +74,9 @@ def test_cuda_release_smoke_serves_a_solo_export_without_dflash(tmp_path, monkey
     monkeypatch.setattr(subprocess, "Popen", inspect_launch)
     run = runpy.run_path(str(Path(__file__).resolve().parents[1] / "packaging/smoke_wheel.py"))["run"]
     with pytest.raises(RuntimeError, match="checked server command"):
-        run(tmp_path / "reports", model, model_format=".pte")
+        run(tmp_path / "reports", model, model_format=".pte", no_dflash=True)
     command = seen[0]
+    assert "--no-dflash" in command
     serve = Mock()
     monkeypatch.setattr(runtime, "serve", serve)
     assert main(command[command.index("serve"):]) == 0
