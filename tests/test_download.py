@@ -226,6 +226,7 @@ def test_image_dflash2_metal_pull_and_offline_serve(hub, monkeypatch, capsys, qu
     chosen, settings = serve.call_args.args
     assert chosen == model and settings.dflash
     options = runtime.server_options(chosen, settings)
+    assert options[options.index("--max-context") + 1] == "131072"
     assert "--dflash" in options
     assert options[options.index("--pos-embed-path") + 1] == str(model.with_name("pos_embed.bin"))
 
@@ -1435,10 +1436,15 @@ def test_metal_glimmer_pulls_and_serves_the_1_5_snapshot(hub, publish_snapshot, 
     assert settings.model_id == "glimmer_1_5" and settings.dflash
     assert settings.tokenizer == "tokenizers/glimmer_1_5"
     assert settings.reasoning_efforts == ["low", "medium", "high", "xhigh"]
+    options = runtime.server_options(model, settings)
+    assert options[options.index("--max-context") + 1] == "1048576"
+
+    assert main(["serve", "--context", "32768"]) == 0
+    assert serve.call_args.args[1].context == 32768
 
 
 @pytest.mark.parametrize("variant,sm,context", [
-    ("metal-int4-text-vision", None, None),
+    ("metal-int4-text-vision", None, 1048576),
     ("cuda-int4-text-vision", 80, 1048560),
     ("cuda-int4-text-vision", 120, 1048560),
     ("cuda-nvfp4-text-vision", 120, 876544),
@@ -1473,8 +1479,9 @@ def test_1_5_vision_variant_pulls_sidecars_and_serves_offline(
     assert settings.model_id == "glimmer_1_5" and settings.dflash
     options = runtime.server_options(model, settings)
     assert options[options.index("--pos-embed-path") + 1] == str(model.with_name("pos_embed.bin"))
+    assert options[options.index("--max-context") + 1] == str(context)
     if sm is not None:
-        assert settings.context == context and settings.dflash_n_draft == 15
+        assert settings.dflash_n_draft == 15
         assert options[options.index("--data-path") + 1] == str(model.with_name("aoti_cuda_blob.ptd"))
     else:
         assert "--data-path" not in options
@@ -2145,7 +2152,10 @@ def test_rocm_glimmer_pulls_1_5_with_vision_and_dflash2(hub, publish_snapshot, r
     assert settings.native_vision_ptn == str(directory / "vision/vision.ptn")
     assert settings.dflash and settings.dflash_draft == str(directory / "dflash2.ptn")
     assert settings.dflash_n_draft == 7
-    assert settings.native_kv_storage == "q4_1" and settings.context == 131072
+    assert settings.native_kv_storage == "q4_1"
+    assert settings.context == 1048576
+    assert main(["serve", "--context", "32768"]) == 0
+    assert serve.call_args.args[1].context == 32768
     assert main(["serve", "--native-kv-storage", "fp16", "--no-dflash"]) == 0
     assert serve.call_args.args[1].native_kv_storage == "fp16" and not serve.call_args.args[1].dflash
 
@@ -2267,6 +2277,7 @@ def test_each_native_variant_serves_with_its_own_draft(hub, monkeypatch, variant
     assert main(["serve"]) == 0
     settings = serve.call_args.args[1]
     assert settings.dflash and settings.dflash_n_draft == 7
+    assert settings.context == 131072
     assert settings.dflash_draft == str(hub.snapshot / folder / draft)
     assert settings.native_vision_ptn == str(hub.snapshot / folder / "vision.ptn")
 

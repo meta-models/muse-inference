@@ -353,6 +353,18 @@ The live smoke serves a local path with the package's default profile, Glimmer
 `MUSE_INFERENCE_MG1_0_ROCM_TOKENIZER` to `tokenizers/glimmer_1_0`; unset it once
 the runner's model moves to Glimmer 1.5. The matching `*_SMOKE_BUDGET_SCALE`
 variable multiplies the smoke's per-turn token budgets.
+
+On Mac, the Python 3.13 wheel tests also use the Glimmer 1.5 Metal export for
+[the long-context regression](../tests/test_metal_long_context.py). It checks the
+1,048,576-token catalog default and the 917,504-token eight-session case. Both
+send short prompts: they verify startup and admission, not full-window inference.
+To run it locally with the wheel installed:
+
+```sh
+MUSE_INFERENCE_METAL_LONG_CONTEXT_MODEL=/path/to/metal-int4-text/model.pte \
+  python -m pytest -q tests/test_metal_long_context.py
+```
+
 PyPI-only promotion does not build or smoke-test, so it needs none of the paths.
 The separate CUDA image regression still tests the catalog's `pull` and `serve`
 semantics; it never supplies a missing path for the generic wheel smoke.
