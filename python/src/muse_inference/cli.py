@@ -297,6 +297,7 @@ def main(argv: list[str] | None = None) -> int:
             print("Run muse-inference serve to start serving.")
             return 0
 
+        from .glimmer import context_limit
         from .runtime import check_platform, resolve_model, serve
 
         values = config_overrides(args.config) if args.config else {}
@@ -355,6 +356,18 @@ def main(argv: list[str] | None = None) -> int:
         elif settings.dflash_draft and not args.dflash_draft:
             # The [backends.native] table is for .ptn models; a .pte carries its own DFlash program.
             settings = settings.model_copy(update={"dflash_draft": None})
+        if model.suffix == ".pte" and "context" not in values:
+            # The catalog's default is for the newest export; an older downloaded one can support less.
+            # An explicit context is never lowered: the worker rejects one the export cannot hold.
+            limit = context_limit(model)
+            if limit is not None and limit < settings.context:
+                update = " Run pull again with --force to check for a newer export." if pulled else ""
+                print(
+                    f"This export supports a context of at most {limit} tokens; using that instead of the "
+                    f"default {settings.context}.{update}",
+                    file=sys.stderr, flush=True,
+                )
+                settings = settings.model_copy(update={"context": limit})
         print(f"Model: {model.absolute()}", file=sys.stderr, flush=True)
         print(
             f"Config: {settings.model_dump_json(exclude={'model'}, indent=2)}",

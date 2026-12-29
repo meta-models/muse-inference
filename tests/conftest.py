@@ -3,7 +3,7 @@
 
 """Small ET12 fixtures compiled with flatc 24.3.25, not a copy of the reader's layout.
 
-To reproduce either fixture, put the JSON in its docstring in model.json and run:
+To reproduce a fixture, put the JSON in its docstring in model.json and run:
     flatc -b third-party/executorch/schema/program.fbs model.json
     xxd -p model.pte
 """
@@ -45,3 +45,19 @@ def text_pte():
         06000000 04000000 0e000000 76697369 6f6e5f65 6e636f64 65720000 07000000
         666f7277 61726400
     """)
+
+
+@pytest.fixture
+def context_pte():
+    """{"execution_plan":[{"name":"forward"},{"name":"get_max_context_len","values":[{"val_type":"Int","val":{"int_val":876544}}],"outputs":[0]}]}"""
+    program = bytes.fromhex("""
+        14000000 45543132 00000000 08000800 00000400 08000000 04000000 02000000
+        84000000 14000000 00000e00 10000400 00000800 00000c00 0e000000 48000000
+        10000000 04000000 01000000 00000000 01000000 0c000000 08000e00 07000800
+        08000000 00000002 0c000000 00000600 10000400 06000000 00600d00 00000000
+        00000000 13000000 6765745f 6d61785f 636f6e74 6578745f 6c656e00 00000600
+        08000400 06000000 04000000 07000000 666f7277 61726400
+    """)
+    declared = (876544).to_bytes(8, "little")
+    assert program.count(declared) == 1
+    return lambda limit: program.replace(declared, limit.to_bytes(8, "little", signed=True))

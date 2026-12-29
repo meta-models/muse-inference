@@ -1584,6 +1584,44 @@ def test_1_5_vision_variant_pulls_sidecars_and_serves_offline(
     assert_snapshot_pull(hub, source, names)
 
 
+def test_a_cached_older_export_serves_at_its_own_context_limit(
+    hub, publish_snapshot, monkeypatch, capsys, context_pte,
+):
+    """The catalog's context is for the newest export; one downloaded before it still starts."""
+    monkeypatch.setattr(download.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(download.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(download, "installed_backend", lambda: "cuda")
+    monkeypatch.setattr(download, "cuda_sm", lambda: 120)
+    names = [f"cuda-nvfp4-text/{name}" for name in ("model.pte", "aoti_cuda_blob.ptd")]
+    publish_snapshot(*names, payloads={names[0]: context_pte(876544)})
+    assert main(["pull", "glimmer"]) == 0
+    publish_snapshot(*names, commit="b" * 40, payloads={names[0]: context_pte(1048576)})
+    assert main(["pull", "glimmer"]) == 0  # Reuses the older download.
+    assert download.default_model().context == 1048560
+    serve = Mock()
+    monkeypatch.setattr(runtime, "serve", serve)
+    capsys.readouterr()
+
+    def served_context(*options):
+        assert main(["serve", *options]) == 0
+        model, settings = serve.call_args.args
+        args = runtime.server_options(model, settings)
+        assert args[args.index("--max-context") + 1] == str(settings.context)
+        return settings.context, "at most 876544 tokens" in capsys.readouterr().err
+
+    assert served_context() == (876544, True)
+    assert served_context("--context", "32768") == (32768, False)
+    # The worker refuses an explicit context the export cannot hold; serve does not lower it.
+    assert served_context("--context", "1048560") == (1048560, False)
+    config = hub.state.with_name("config.toml")
+    config.write_text("context = 1048560\n")
+    assert served_context("--config", str(config)) == (1048560, False)
+
+    assert main(["pull", "glimmer", "--force"]) == 0
+    capsys.readouterr()
+    assert served_context() == (1048560, False)
+
+
 def test_pull_updates_a_download_only_when_the_hub_files_differ(hub, publish_snapshot, capsys):
     source = download._model_source("1.5")
     name = "metal-int4-text/model.pte"
