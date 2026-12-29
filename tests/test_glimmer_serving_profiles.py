@@ -58,7 +58,8 @@ for line in sys.stdin:
     assert request["op"] == "generate"
     rid = request["request_id"]
     session_id = request.get("session_id")
-    if session_id is not None and session_id not in sessions and len(sessions) >= capacity:
+    # Anonymous requests need a free slot too, but do not retain it after generation.
+    if session_id not in sessions and len(sessions) >= capacity:
         print(json.dumps({
             "request_id": rid,
             "error": "session capacity exhausted",
@@ -154,12 +155,15 @@ def test_bundled_1_5_default(current):
     assert strengths(worker_prompt(current)) == ["512"]
 
 
-def test_http_evicts_idle_sessions_without_request_queue(app_for):
-    # This exercises the production app directly, without runtime.QueuedRequests.
-    with app_for(CURRENT, concurrency=1, evict_idle_sessions=True) as client:
-        for headers in ({"x-session-affinity": "A"}, {"x-session-affinity": "B"}, {}):
-            response = post(client, headers=headers)
-            assert response.status_code == 200, response.text
+@pytest.mark.parametrize("evict,expected", [(False, (200, 429, 429)), (True, (200, 200, 200))])
+def test_http_idle_session_eviction_without_request_queue(app_for, evict, expected):
+    headers = ({"x-session-affinity": "A"}, {"x-session-affinity": "B"}, {})
+    with app_for(CURRENT, concurrency=1, evict_idle_sessions=evict) as client:
+        for affinity, status in zip(headers, expected, strict=True):
+            response = post(client, headers=affinity)
+            assert response.status_code == status, response.text
+            if status == 429:
+                assert response.json()["error"]["code"] == "capacity_exhausted"
 
 
 @pytest.mark.parametrize(
