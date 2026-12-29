@@ -212,6 +212,28 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   }'
 ```
 
+### Stateless Responses API
+
+`POST /v1/responses` accepts text or a list of messages, function calls and
+function results. It uses the same model, request limits and queue as chat
+completions. For example, with the Glimmer 1.5 server running:
+
+```sh
+curl -N http://127.0.0.1:8000/v1/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"glimmer_1_5","input":"Say hello.","stream":true,"store":false}'
+```
+
+Omit `stream` for a single JSON response. Set `reasoning.effort` to select
+reasoning strength. The endpoint returns visible text and usage counts.
+To continue a conversation, send the full history, including prior output
+items. For each `function_call`, run the function on the client and append
+a `function_call_output` with the matching `call_id` and a text `output`.
+
+Only client-side function tools are forwarded. Other advertised tools in
+mixed lists are skipped. Hosted tools, strict schemas, media, background
+execution and stored conversations (`previous_response_id`) are unsupported.
+
 ## Help
 
 ```sh
