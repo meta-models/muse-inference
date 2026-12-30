@@ -7,6 +7,10 @@ glimmer: glimmer_1_5
 "1.5": glimmer_1_5
 
 # Resolve the official release branch when fetching; verify the files from that snapshot together.
+# The -text variants set image: false, so the default pull and serve stay text only even if such
+# a variant moves to an export that also has a vision encoder. To move one, point its directory at
+# the -text-vision export and list the same files, pos_embed.bin included. Leave the published
+# -text directories as they are: released versions read them without this setting.
 glimmer_1_5:
   serving:
     tokenizer: tokenizers/glimmer_1_5
@@ -25,6 +29,7 @@ glimmer_1_5:
           revision: main
           directory: cuda-int4-text
           files: [model.pte, aoti_cuda_blob.ptd]
+          image: false
           dflash: true
           dflash_n_draft: 15
           # The draft needs one 16-token block beyond the session context.
@@ -48,6 +53,7 @@ glimmer_1_5:
           revision: main
           directory: cuda-nvfp4-text
           files: [model.pte, aoti_cuda_blob.ptd]
+          image: false
           dflash: true
           dflash_n_draft: 15
           context: 1048560
@@ -75,6 +81,7 @@ glimmer_1_5:
           revision: main
           directory: cuda-nvfp4-text
           files: [model.pte, aoti_cuda_blob.ptd]
+          image: false
           dflash: true
           dflash_n_draft: 15
           context: 1048560
@@ -112,6 +119,7 @@ glimmer_1_5:
           revision: main
           directory: metal-int4-text
           files: [model.pte]
+          image: false
           dflash: true
           context: 1048576
         metal-int4-text-vision:
@@ -126,7 +134,7 @@ glimmer_1_5:
 # Variant names match checkpoint folders.
 # Each backend selects its recommended variant for one platform.
 # Platform identifiers are <system>-<machine>, lowercase, from Python's platform module.
-# dflash and optional context set serving defaults after pull.
+# dflash, image and optional context set serving defaults after pull.
 # files lists the complete export relative to directory, enabling offline reuse.
 glimmer_1_0:
   serving:

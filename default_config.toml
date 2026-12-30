@@ -44,6 +44,11 @@ default_max_tokens = 16384
 # Concurrent sessions/requests. Higher values use more memory.
 concurrency = 4
 
+# Image and video prompts for a model with a vision encoder; other models ignore it.
+# false serves text only and never loads the encoder. Unset, a pulled model uses its own
+# mode and any other model serves images.
+# image = false
+
 # Reusable prompt-prefix snapshots; 0 disables caching.
 # On a GPU, greedy output can vary with the cache's state at near-ties, for text and
 # image prompts alike; set 0 (--prefix-cache-entries 0) for bit-reproducible runs.

@@ -5,6 +5,7 @@
 
 import hashlib
 import importlib
+import json
 import os
 import runpy
 from pathlib import Path
@@ -13,6 +14,7 @@ from unittest.mock import Mock, call
 
 import httpx
 import pytest
+import yaml
 from huggingface_hub.errors import (
     GatedRepoError,
     HfHubHTTPError,
@@ -24,6 +26,7 @@ from huggingface_hub.errors import (
 from muse_inference import catalog as model_catalog
 from muse_inference import download, glimmer, runtime
 from muse_inference.cli import main
+from muse_inference.resources import resource_path
 
 
 @pytest.fixture
@@ -1582,6 +1585,85 @@ def test_1_5_vision_variant_pulls_sidecars_and_serves_offline(
     else:
         assert "--data-path" not in options
     assert_snapshot_pull(hub, source, names)
+
+
+@pytest.mark.parametrize(("system", "machine", "sm", "variant"), [
+    ("Darwin", "arm64", None, "metal-int4-text"),
+    ("Linux", "x86_64", 80, "cuda-int4-text"),
+    ("Linux", "x86_64", 120, "cuda-nvfp4-text"),
+    ("Linux", "aarch64", 121, "cuda-nvfp4-text"),
+])
+@pytest.mark.parametrize("moved", [False, True])
+def test_the_default_pull_and_serve_stay_text_only(
+    hub, publish_snapshot, tmp_path, monkeypatch, capsys, text_pte, vision_pte, system, machine, sm, variant, moved,
+):
+    """On the published text export, and after the catalog moves the variant to the -text-vision export."""
+    monkeypatch.setattr(download.platform, "system", lambda: system)
+    monkeypatch.setattr(download.platform, "machine", lambda: machine)
+    monkeypatch.setattr(download, "cuda_sm", lambda: sm)
+    monkeypatch.setattr(glimmer, "launcher_help", lambda: "--image, --no-image")
+    if moved:
+        data = yaml.safe_load(resource_path("models.yaml").read_text())
+        for backend in data["glimmer_1_5"]["backends"].values():
+            if variant in backend["variants"]:
+                vision = backend["variants"][f"{variant}-vision"]
+                backend["variants"][variant].update(directory=vision["directory"], files=vision["files"])
+        path = tmp_path / "moved.yaml"
+        path.write_text(yaml.safe_dump(data))
+        monkeypatch.setenv("MUSE_INFERENCE_CATALOG", str(path))
+    source = download._model_source("glimmer", variant)
+    names = [f"{source.directory}/{name}" for name in source.files]
+    publish_snapshot(*names, payloads={names[0]: vision_pte if moved else text_pte})
+    model = hub.snapshot / names[0]
+    serve = Mock()
+    monkeypatch.setattr(runtime, "serve", serve)
+
+    def check(flags, images):
+        assert main(["serve", *flags]) == 0
+        assert serve.call_args.args[0] == model
+        settings = serve.call_args.args[1]
+        assert glimmer.accepts_images(model, settings) is images
+        options = runtime.server_options(model, settings)
+        assert ("--no-image" in options) is (moved and not images)
+        assert ("--pos-embed-path" in options) is images
+
+    shipped = ["--config", str(resource_path("default_config.toml"))]
+    assert main(["pull", "glimmer"]) == 0
+    check([], False)
+    check(shipped, False)
+    check(["--image"], moved)
+    if not moved:
+        return
+    # Both variants use one download: switch between them offline, and removing one keeps the selected other.
+    hub.api.model_info.side_effect = httpx.ConnectError("offline")
+    for chosen, images in ((f"{variant}-vision", True), (variant, False)):
+        assert main(["pull", "glimmer", "--variant", chosen]) == 0
+        check([], images)
+        capsys.readouterr()
+        assert main(["pull", "--list"]) == 0
+        listed = [line.split()[0] for line in capsys.readouterr().out.splitlines() if line.endswith("[selected]")]
+        assert listed == [chosen]
+    assert main(["pull", "glimmer", "--remove", "--variant", f"{variant}-vision"]) == 0
+    assert "still used by" in capsys.readouterr().out
+    check([], False)
+    assert main(["pull", "glimmer", "--remove", "--variant", variant]) == 0
+    assert not model.exists() and download.default_model() is None
+
+
+@pytest.mark.parametrize("vision", [False, True])
+def test_a_selection_saved_before_the_image_setting_serves_as_it_did(hub, monkeypatch, text_pte, vision_pte, vision):
+    model = hub.snapshot / "saved/model.pte"
+    model.parent.mkdir(parents=True)
+    model.write_bytes(vision_pte if vision else text_pte)
+    model.with_name("pos_embed.bin").touch()
+    selection = {"model_id": "glimmer_1_5", "tokenizer": "tokenizers/glimmer_1_5", "dflash": True, "path": str(model)}
+    download.default_model_file().parent.mkdir(parents=True, exist_ok=True)
+    download.default_model_file().write_text(json.dumps(selection))
+    serve = Mock()
+    monkeypatch.setattr(runtime, "serve", serve)
+    assert main(["serve"]) == 0
+    options = runtime.server_options(*serve.call_args.args[:2])
+    assert "--no-image" not in options and ("--pos-embed-path" in options) is vision
 
 
 def test_a_cached_older_export_serves_at_its_own_context_limit(
