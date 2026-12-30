@@ -314,6 +314,7 @@ def main(argv: list[str] | None = None) -> int:
             if (
                 settings.model is None
                 and not values.keys() & UNADVERTISED_SETTINGS
+                and not (args.evict_idle_sessions or args.queue_requests)
                 and not selection_needs_its_own_server()
                 and reusable_server(settings, expected_id=values.get("model_id"))
             ):
@@ -377,15 +378,15 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
         if script is not None:
-            return launch_script(model, settings, script, script_args)
+            return launch_script(model, settings, script, script_args, queue_requests=args.queue_requests)
         if target == "open-webui":
             from .webui import launch_open_webui
 
-            return launch_open_webui(model, settings)
+            return launch_open_webui(model, settings, queue_requests=args.queue_requests)
         if target:
             from .launch import launch_agent
 
-            return launch_agent(model, settings, target)
+            return launch_agent(model, settings, target, queue_requests=args.queue_requests)
         serve(
             model,
             settings,

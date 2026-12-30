@@ -353,6 +353,30 @@ def test_attach_script_preserves_existing_service(tmp_path, model_id, health, ex
             thread.join()
 
 
+@pytest.mark.parametrize("client", ["muse", "pi"])
+def test_queue_requests_reaches_a_launched_clients_server(run_launch, tmp_path, client):
+    with run_launch(client=client, target_args=[client, "--queue-requests"]) as (proc, _):
+        _, err = proc.communicate(timeout=10)
+        assert proc.returncode == 7, err
+        assert json.loads((tmp_path / "server.json").read_text())["queue_requests"] is True
+
+
+@pytest.mark.parametrize("flags", [[], ["--queue-requests"]], ids=["default", "queued"])
+def test_queue_requests_reaches_a_script_server(run_launch, tmp_path, flags):
+    script = tmp_path / "queued.py"
+    script.write_text("print('done')\n")
+    with run_launch(target_args=[*flags, script.name]) as (proc, _):
+        _, err = proc.communicate(timeout=10)
+        assert proc.returncode == 0, err
+        assert json.loads((tmp_path / "server.json").read_text())["queue_requests"] is bool(flags)
+
+
+def test_queue_requests_reaches_the_open_webui_server(run_launch, tmp_path):
+    with run_launch(client="open-webui", target_args=["open-webui", "--queue-requests"]) as (proc, _):
+        wait_for(lambda: (tmp_path / "webui.json").exists())
+        assert json.loads((tmp_path / "server.json").read_text())["queue_requests"] is True
+
+
 @pytest.mark.parametrize("host", ["127.0.0.1", "0.0.0.0"])
 @pytest.mark.parametrize("client", ["muse", "pi", "omp", "hermes", "opencode"])
 def test_launch_waits_for_server_and_preserves_exit_code(run_launch, tmp_path, host, client):

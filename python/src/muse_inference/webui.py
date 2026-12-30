@@ -120,7 +120,7 @@ def _wait_ready(process, url: str, name: str, server=None) -> None:
             time.sleep(0.1)
 
 
-def launch_open_webui(model: Path, settings: Settings) -> int:
+def launch_open_webui(model: Path, settings: Settings, *, queue_requests: bool = False) -> int:
     binary = shutil.which("open-webui") or shutil.which(str(Path.home() / ".local/bin/open-webui"))
     if binary is None:
         raise ValueError(
@@ -163,6 +163,7 @@ def launch_open_webui(model: Path, settings: Settings) -> int:
                                 str(model.absolute()),
                                 settings.model_dump_json(),
                                 str(listener.fileno()),
+                                *(["--queue-requests"] if queue_requests else []),
                             ],
                             pass_fds=(listener.fileno(),),
                             start_new_session=True,
@@ -217,4 +218,5 @@ if __name__ == "__main__":
             Settings.model_validate_json(sys.argv[2]),
             listener,
             evict_idle_sessions=True,
+            queue_requests="--queue-requests" in sys.argv[4:],
         )
