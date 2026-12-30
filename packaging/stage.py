@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import os
 import platform
@@ -79,6 +80,14 @@ def stb_directory(build: Path) -> Path:
                     stb = Path(value)
                 break
     return stb
+
+
+def _beta_fixes():
+    """Load the beta fixes for the staged serving sources as their own module."""
+    spec = importlib.util.spec_from_file_location("beta_fixes", ROOT / "packaging/beta_fixes.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def stage(
@@ -177,6 +186,7 @@ def _stage(
                 raise ValueError(
                     f"Worker depends on an unbundled library: {dependency}. Build a self-contained worker first."
                 )
+    beta_fixes, applied_fixes = _beta_fixes(), set()
     vendor = package / "_vendor"
     vendor.mkdir(parents=True)
     (vendor / "__init__.py").write_text(
@@ -192,7 +202,7 @@ def _stage(
                 continue
             output = vendor / destination / relative
             output.parent.mkdir(parents=True, exist_ok=True)
-            text = path.read_text()
+            text = beta_fixes.apply(destination, relative, path.read_text(), applied_fixes)
             for old, new in REWRITES.items():
                 text = text.replace(old, new)
             if destination == "glimmer" and relative == Path("serve_batching.py"):
@@ -213,6 +223,8 @@ def _stage(
                         raise ValueError(f"Unpackaged upstream dependency in {path}")
             output.write_text(text)
     shutil.copy2(source / "LICENSE", vendor / "LICENSE")
+    if applied_fixes:
+        metadata["beta_fixes"] = sorted(applied_fixes)
     (vendor / "provenance.json").write_text(json.dumps(metadata, indent=2) + "\n")
     native = package / "_native"
     native.mkdir()
