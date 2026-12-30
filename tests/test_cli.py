@@ -260,6 +260,8 @@ def test_tokenizer_override_with_selected_model_starts_own_script_server(tmp_pat
         (["--no-helion-attention"], None),
         (["--helion-attention"], None),
         (["--no-helion-kernels"], None),
+        (["--queue-requests"], None),
+        (["--evict-idle-sessions"], None),
         (["--helion-kernels"], None),
         (["--no-device-optimized-linears"], None),
         (["--native-device", "cpu"], None),

@@ -76,7 +76,7 @@ def _register_pi_extension() -> Path:
     return extension
 
 
-def launch_agent(model: Path, settings: Settings, name: str) -> int:
+def launch_agent(model: Path, settings: Settings, name: str, *, queue_requests: bool = False) -> int:
     label = {"muse": "Muse", "pi": "Pi", "omp": "Oh My Pi", "hermes": "Hermes Agent", "opencode": "OpenCode"}[name]
     binary = shutil.which(name) or shutil.which(str(Path.home() / ".local/bin" / name))
     if binary is None and name == "opencode":
@@ -206,7 +206,7 @@ def launch_agent(model: Path, settings: Settings, name: str) -> int:
                 local_model,
                 "--offline",
             ]
-    return _launch(model, settings, name, label, origin, command, env)
+    return _launch(model, settings, name, label, origin, command, env, queue_requests=queue_requests)
 
 
 def _origin(settings: Settings) -> str:
@@ -245,7 +245,9 @@ def reusable_server(settings: Settings, *, expected_id: str | None = None) -> bo
         raise ValueError(f"muse-inference at {origin} is not ready.")
 
 
-def launch_script(model: Path | None, settings: Settings, script: Path, args: list[str]) -> int:
+def launch_script(
+    model: Path | None, settings: Settings, script: Path, args: list[str], *, queue_requests: bool = False
+) -> int:
     origin = _origin(settings)
     env = dict(os.environ, MUSE_INFERENCE_BASE_URL=f"{origin}/v1")
     command = [sys.executable, str(script.absolute()), *args]
@@ -261,7 +263,7 @@ def launch_script(model: Path | None, settings: Settings, script: Path, args: li
                     _stop_agent(child)
         finally:
             signal.signal(signal.SIGTERM, old_term)
-    return _launch(model, settings, "script", str(script), origin, command, env)
+    return _launch(model, settings, "script", str(script), origin, command, env, queue_requests=queue_requests)
 
 
 # The worker's per-generation DFlash acceptance line under --native-dflash-stats.
@@ -278,7 +280,7 @@ def _relay_dflash_stats(log) -> None:
 
 def _launch(
     model: Path, settings: Settings, name: str, label: str, origin: str,
-    command: list[str], env: dict[str, str],
+    command: list[str], env: dict[str, str], *, queue_requests: bool = False,
 ) -> int:
     # Bind before starting the child so an existing server can never be mistaken for ours.
     with bind_server(settings.host, settings.port) as listener:
@@ -292,6 +294,7 @@ def _launch(
                     settings.model_dump_json(),
                     str(listener.fileno()),
                     name,
+                    *(["--queue-requests"] if queue_requests else []),
                 ],
                 pass_fds=(listener.fileno(),),
                 start_new_session=True,
@@ -361,5 +364,5 @@ if __name__ == "__main__":
             api_dialect="openrouter" if sys.argv[4] == "muse" else "openai",
             # Agents may start new conversations without releasing old sessions.
             evict_idle_sessions=True,
-            queue_requests=sys.argv[4] in {"omp", "hermes", "opencode"},
+            queue_requests="--queue-requests" in sys.argv[5:] or sys.argv[4] in {"omp", "hermes", "opencode"},
         )
