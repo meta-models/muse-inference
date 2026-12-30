@@ -1587,7 +1587,7 @@ def test_1_5_vision_variant_pulls_sidecars_and_serves_offline(
 def test_a_cached_older_export_serves_at_its_own_context_limit(
     hub, publish_snapshot, monkeypatch, capsys, context_pte,
 ):
-    """The catalog's context is for the newest export; one downloaded before it still starts."""
+    """The catalog's context is for the newest export; an older one that pull cannot update still starts."""
     monkeypatch.setattr(download.platform, "system", lambda: "Linux")
     monkeypatch.setattr(download.platform, "machine", lambda: "x86_64")
     monkeypatch.setattr(download, "installed_backend", lambda: "cuda")
@@ -1596,7 +1596,8 @@ def test_a_cached_older_export_serves_at_its_own_context_limit(
     publish_snapshot(*names, payloads={names[0]: context_pte(876544)})
     assert main(["pull", "glimmer"]) == 0
     publish_snapshot(*names, commit="b" * 40, payloads={names[0]: context_pte(1048576)})
-    assert main(["pull", "glimmer"]) == 0  # Reuses the older download.
+    hub.api.model_info.side_effect = httpx.ConnectError("offline")
+    assert main(["pull", "glimmer"]) == 0  # Keeps the older download.
     assert download.default_model().context == 1048560
     serve = Mock()
     monkeypatch.setattr(runtime, "serve", serve)
@@ -1617,7 +1618,8 @@ def test_a_cached_older_export_serves_at_its_own_context_limit(
     config.write_text("context = 1048560\n")
     assert served_context("--config", str(config)) == (1048560, False)
 
-    assert main(["pull", "glimmer", "--force"]) == 0
+    hub.api.model_info.side_effect = None
+    assert main(["pull", "glimmer"]) == 0
     capsys.readouterr()
     assert served_context() == (1048560, False)
 

@@ -357,13 +357,12 @@ def main(argv: list[str] | None = None) -> int:
             # The [backends.native] table is for .ptn models; a .pte carries its own DFlash program.
             settings = settings.model_copy(update={"dflash_draft": None})
         if model.suffix == ".pte" and "context" not in values:
-            # The catalog's default is for the newest export; an older downloaded one can support less.
+            # The catalog's default is for the newest export; an older one can support less.
             # An explicit context is never lowered: the worker rejects one the export cannot hold.
             limit = context_limit(model)
             if limit is not None and limit < settings.context:
                 update = (
-                    " To get the current export, repeat the pull command you used, including any --variant, "
-                    "with --force. That downloads the whole export again."
+                    " To check for a newer export, repeat the pull command you used, including any --variant."
                 ) if pulled else ""
                 print(
                     f"This export supports a context of at most {limit} tokens; using that instead of the "
