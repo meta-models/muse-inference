@@ -301,6 +301,25 @@ def test_linux_backend_must_be_cuda_or_rocm(monkeypatch):
         build["main"]()
 
 
+def test_cuda_toolkit_license(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    read = runpy.run_path(str(root / "packaging/stage.py"))["cuda_toolkit_license"]
+    title = "CUDA Toolkit End User License Agreement\n"
+    eula = title + "CUDA Toolkit Supplement to Software License Agreement\nLinux\nlibcudart.so\n"
+    license_file = tmp_path / "LICENSE"
+    license_file.write_text(eula)
+    with pytest.raises(ValueError, match="Missing CUDA redistribution license"):
+        read(tmp_path)
+    (tmp_path / "conda-meta").mkdir()
+    assert read(tmp_path) == eula
+    for invalid in ("", "Another package's license", title):
+        license_file.write_text(invalid)
+        with pytest.raises(ValueError, match="Not a CUDA Toolkit EULA"):
+            read(tmp_path)
+    (tmp_path / "EULA.txt").write_text(eula)
+    assert read(tmp_path) == eula
+
+
 def test_cuda_video_is_enabled_only_with_the_ffmpeg_decoder(tmp_path):
     root = Path(__file__).resolve().parents[1]
     ffmpeg = runpy.run_path(str(root / "packaging/ffmpeg.py"))
