@@ -89,6 +89,16 @@ For a local Glimmer 1.0 export, add `--tokenizer tokenizers/glimmer_1_0`.
 
 For CUDA, export directly with ExecuTorch and keep `aoti_cuda_blob.ptd` beside the `.pte`. The worker uses the model’s Helion prefill kernels (attention and any int4 × int8 GEMMs) by default on a matching GPU. Otherwise it uses the standard kernels. Serving does not require the Helion Python package.
 
+**GB200 and GB300 on Linux AArch64:** Build the CUDA worker from a checkout that supports Linux AArch64. If your Conda CUDA toolkit provides the toolkit notice as `LICENSE` instead of `EULA.txt`, the build must support that layout too. Use `serve --model` with a compatible local export, not `pull`.
+
+For a single-target worker build, run `export TORCH_CUDA_ARCH_LIST=10.0` (GB200) or `export TORCH_CUDA_ARCH_LIST=10.3` (GB300) before **Install from source**. This setting does not retarget the `.pte`. Under [NVIDIA’s CUDA 13.2 Blackwell compatibility rules](https://docs.nvidia.com/cuda/archive/13.2.0/blackwell-compatibility-guide/index.html), ordinary `sm_100` worker cubins are compatible with GB300, but architecture-specific `sm_100a` model kernels are not.
+
+Use an ExecuTorch export with AArch64 host libraries and kernels for the target GPU (`sm_100a` on GB200 or `sm_103a` on GB300 for architecture-specific kernels). Helion support on the export host is needed only for Helion prefill. For a local Glimmer 1.5 NVFP4 text export built for DFlash2 and an 876,544-token serving context:
+
+```sh
+muse-inference serve --model "$MODEL_PATH" --dflash --dflash-n-draft 15 --context 876544
+```
+
 Set `helion_kernels = false` under `[backends.cuda]` or pass `serve --no-helion-kernels` to disable them. `--helion-kernels` overrides a disabled config. On Mac, `helion_attention` and `device_optimized_linears` remain independent.
 
 </details>
