@@ -17,6 +17,7 @@ from huggingface_hub.errors import (
     GatedRepoError,
     HfHubHTTPError,
     LocalEntryNotFoundError,
+    OfflineModeIsEnabled,
     RepositoryNotFoundError,
     RevisionNotFoundError,
 )
@@ -104,7 +105,9 @@ def publish_snapshot(hub, tmp_path):
 def assert_snapshot_pull(hub, source, names, *, force=False):
     online = [c for c in download.snapshot_download.call_args_list if not c.kwargs.get("local_files_only")]
     assert online == [call(source.repo_id, revision="main", allow_patterns=names, force_download=force)]
-    hub.api.model_info.assert_called_once_with(source.repo_id, revision=hub.snapshot.name, files_metadata=True)
+    # Only the check for a newer export sets a timeout.
+    lookups = [c for c in hub.api.model_info.call_args_list if "timeout" not in c.kwargs]
+    assert lookups == [call(source.repo_id, revision=hub.snapshot.name, files_metadata=True)]
     hub.fetch.assert_not_called()
 
 
@@ -1557,7 +1560,7 @@ def test_1_5_vision_variant_pulls_sidecars_and_serves_offline(
     assert main(pull) == 0
     assert_snapshot_pull(hub, source, names)
 
-    hub.api.model_info.side_effect = AssertionError("offline selection must not contact the Hub")
+    hub.api.model_info.side_effect = httpx.ConnectError("offline")
     assert main(pull) == 0
     serve = Mock()
     monkeypatch.setattr(runtime, "serve", serve)
@@ -1576,22 +1579,84 @@ def test_1_5_vision_variant_pulls_sidecars_and_serves_offline(
     assert_snapshot_pull(hub, source, names)
 
 
-def test_main_cache_stays_offline_until_force_resolves_the_new_tip(hub, publish_snapshot):
+def online_pulls():
+    return [c for c in download.snapshot_download.call_args_list if not c.kwargs.get("local_files_only")]
+
+
+def test_pull_updates_a_download_only_when_the_hub_files_differ(hub, publish_snapshot, capsys):
     source = download._model_source("1.5")
     name = "metal-int4-text/model.pte"
-    publish_snapshot(name)
-    old_model = download.pull("1.5")
-    publish_snapshot(name, commit="b" * 40)
+    publish_snapshot(name, payloads={name: b"one"})
+    old = download.pull("1.5")
     hub.state.unlink()  # A cache hit does not depend on a previous selection.
+
+    # A new commit with the same file is not a new export.
+    publish_snapshot(name, "README.md", commit="b" * 40, payloads={name: b"one"})
     download.snapshot_download.reset_mock()
     hub.api.model_info.reset_mock()
+    assert download.pull("1.5") == old
+    hub.api.model_info.assert_called_once_with(
+        source.repo_id, revision="main", files_metadata=True, timeout=download.HUB_CHECK_SECONDS,
+    )
+    assert online_pulls() == []
+    capsys.readouterr()
 
-    assert download.pull("1.5") == old_model
-    hub.api.model_info.assert_not_called()
-    assert all(c.kwargs.get("local_files_only") for c in download.snapshot_download.call_args_list)
+    publish_snapshot(name, commit="c" * 40, payloads={name: b"three"})
+    hub.api.model_info.reset_mock()
+    assert main(["pull", "1.5"]) == 0
+    assert "newer metal-int4-text export (5 bytes to download)" in capsys.readouterr().out
+    assert_snapshot_pull(hub, source, [name])
+    selected = download.default_model()
+    assert selected.path == hub.snapshot / name != old
+    assert selected.path.read_bytes() == b"three"
+    assert old.read_bytes() == b"one"  # A running server may still use it.
+
+    # --force downloads again whatever is there.
+    download.snapshot_download.reset_mock()
+    hub.api.model_info.reset_mock()
     assert main(["pull", "1.5", "--force"]) == 0
     assert_snapshot_pull(hub, source, [name], force=True)
-    assert download.default_model().path == hub.snapshot / name != old_model
+
+
+@pytest.mark.parametrize("failure,reason", [
+    (httpx.ConnectError("no route"), "no route"),
+    (httpx.ReadTimeout(""), "ReadTimeout"),
+    (OfflineModeIsEnabled("offline"), "HF_HUB_OFFLINE is set"),
+    (None, "no SHA-256"),
+])
+def test_pull_keeps_a_complete_download_when_the_hub_cannot_be_compared(
+    hub, publish_snapshot, capsys, failure, reason,
+):
+    name = "metal-int4-text/model.pte"
+    publish_snapshot(name)
+    old = download.pull("1.5")
+    publish_snapshot(name, commit="b" * 40)
+    hub.info.siblings[0].lfs = None
+    hub.api.model_info.side_effect = failure
+    download.snapshot_download.reset_mock()
+    capsys.readouterr()
+    assert main(["pull", "1.5"]) == 0
+    error = capsys.readouterr().err
+    assert "Could not check for a newer metal-int4-text export" in error and reason in error
+    assert download.default_model().path == old and online_pulls() == []
+
+
+def test_a_failed_update_keeps_the_previous_selection(hub, publish_snapshot, capsys):
+    name = "metal-int4-text/model.pte"
+    publish_snapshot(name)
+    old = download.pull("1.5")
+    publish_snapshot(name, commit="b" * 40)
+    local = download.snapshot_download.side_effect
+
+    def interrupted(*args, **kwargs):
+        if kwargs.get("local_files_only"):
+            return local(*args, **kwargs)
+        raise httpx.ReadError("connection lost")
+
+    download.snapshot_download.side_effect = interrupted
+    assert main(["pull", "1.5"]) == 1
+    assert "connection lost" in capsys.readouterr().err
+    assert download.default_model().path == old and old.is_file()
 
 
 def test_verified_main_snapshot_with_plain_files_is_reusable_offline(hub, publish_snapshot):
@@ -1602,7 +1667,7 @@ def test_verified_main_snapshot_with_plain_files_is_reusable_offline(hub, publis
     model.unlink()
     model.write_bytes(contents)  # Hub caches need not support symlinks.
     hub.state.unlink()
-    hub.api.model_info.side_effect = AssertionError("verified cache must not contact the Hub")
+    hub.api.model_info.side_effect = httpx.ConnectError("offline")
     assert download.pull("glimmer") == model
     assert download.default_model().sha256 == {"model.pte": hashlib.sha256(contents).hexdigest()}
 
@@ -2224,7 +2289,7 @@ def test_rocm_glimmer_pulls_1_5_with_vision_and_dflash2(hub, publish_snapshot, r
     assert saved.vision == "vision/vision.ptn" and saved.dflash_draft == "dflash2.ptn"
     assert saved.native_kv_storage == "q4_1"
 
-    hub.api.model_info.side_effect = AssertionError("must reuse the cached export offline")
+    hub.api.model_info.side_effect = httpx.ConnectError("offline")
     assert main(["pull", "1.5"]) == 0
     assert download.default_model() == saved
     assert main(["pull", "glimmer", "--list"]) == 0

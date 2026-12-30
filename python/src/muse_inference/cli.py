@@ -58,7 +58,8 @@ Run muse-inference pull --help or muse-inference serve --help for options.""",
     command = commands.add_parser(
         "pull", help="Download or select a model", allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Select the model for the next serve. Complete downloads are reused offline.\n"
+        description="Select the model for the next serve. A downloaded model is reused while it matches the\n"
+        "Hub's SHA-256, and updated when the Hub has a newer export. Offline, it is used as it is.\n"
         "Glimmer 1.5 uses NVFP4 on SM120 and INT4 on SM80 through SM119. On SM121 or newer x86-64\n"
         "GPUs, pass --variant cuda-int4-text. DGX Spark (Linux aarch64, SM121) uses NVFP4.\n"
         "ROCm uses native INT4 with vision and DFlash2.\n"
@@ -81,7 +82,7 @@ Run muse-inference pull --help or muse-inference serve --help for options.""",
     )
     actions = command.add_mutually_exclusive_group()
     actions.add_argument(
-        "--force", action="store_true", help="Re-download the model even if it is cached"
+        "--force", action="store_true", help="Download the model again even if the downloaded one is current"
     )
     actions.add_argument(
         "--list", action="store_true",

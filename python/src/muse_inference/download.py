@@ -24,6 +24,7 @@ from huggingface_hub import (
 from huggingface_hub.errors import (
     GatedRepoError,
     LocalEntryNotFoundError,
+    OfflineModeIsEnabled,
     RepositoryNotFoundError,
     RevisionNotFoundError,
 )
@@ -50,6 +51,10 @@ try:
     from httpx2 import HTTPError as HubHTTPError
 except ImportError:
     HubHTTPError = httpx.HTTPError
+
+
+# How long pull waits for the Hub before it uses a complete download as it is.
+HUB_CHECK_SECONDS = 10
 
 
 class PulledModel(ModelExport):
@@ -674,6 +679,40 @@ def _cached_source(source: ModelSource, snapshot: Path) -> ModelSource | None:
     return source.model_copy(update={"sha256": digests})
 
 
+def _is_current(cached: ModelSource, source: ModelSource) -> bool:
+    """Whether a verified download of a release-branch export still has the Hub's files.
+
+    A complete download stays usable when the Hub cannot say: offline, or with no digest to compare."""
+    if not _follows_release_branch(source):
+        return True  # A pinned commit or digest does not move.
+    reason = "the Hub lists no SHA-256 for its files"
+    try:
+        info = HfApi().model_info(
+            source.repo_id, revision=source.revision, files_metadata=True, timeout=HUB_CHECK_SECONDS,
+        )
+    except OfflineModeIsEnabled:
+        reason = "HF_HUB_OFFLINE is set"
+    except (httpx.HTTPError, HubHTTPError) as error:
+        reason = str(error) or type(error).__name__
+    else:
+        siblings = {file.rfilename: file for file in info.siblings}
+        names = {name: str(PurePosixPath(source.directory) / name) for name in cached.sha256}
+        hub = {
+            name: getattr(getattr(siblings.get(path), "lfs", None), "sha256", None) for name, path in names.items()
+        }
+        if all(isinstance(digest, str) for digest in hub.values()):
+            changed = [names[name] for name, digest in hub.items() if digest != cached.sha256[name]]
+            if changed:
+                size = _download_size(changed, {name: siblings[name].size for name in changed})
+                print(f"The Hub has a newer {source.directory} export ({size} to download).", flush=True)
+            return not changed
+    print(
+        f"Could not check for a newer {source.directory} export: {reason}. Using the downloaded one.",
+        file=sys.stderr, flush=True,
+    )
+    return True
+
+
 def pull(version: str, variant: str | None = None, force: bool = False) -> Path:
     source = _model_source(version, variant)
     if not force and source.files is not None:
@@ -682,7 +721,10 @@ def pull(version: str, variant: str | None = None, force: bool = False) -> Path:
         if complete:
             snapshot = _snapshot_root(local[0], source)
             cached_source = _cached_source(source, snapshot)
-            if cached_source is not None and _cached_files_match(cached_source, local[1], snapshot):
+            if (
+                cached_source is not None and _is_current(cached_source, source)
+                and _cached_files_match(cached_source, local[1], snapshot)
+            ):
                 model = local[0]
                 _save_default(model, cached_source)
                 print(f"Using downloaded model: {model.name}", flush=True)

@@ -25,7 +25,7 @@ the default cache format for a pulled native variant. The
 ExecuTorch revision the wheels pin serves native vision; the CI image smoke
 still covers only the CUDA `.pte` export.
 
-The `glimmer` alias points to `glimmer_1_5`. Its text exports support Metal and CUDA. The ROCm wheel selects `native-int4` with vision and DFlash2. Keep `"1.0": glimmer_1_0` and its exports. A pull saves the selected model, tokenizer and companions together. Bare `serve` uses that selection offline. Updating the wheel alone does not change a user's existing selection.
+The `glimmer` alias points to `glimmer_1_5`. Its text exports support Metal and CUDA. The ROCm wheel selects `native-int4` with vision and DFlash2. Keep `"1.0": glimmer_1_0` and its exports. A pull saves the selected model, tokenizer and companions together. Bare `serve` uses that selection offline. Updating the wheel or the Hub alone does not change a user's existing selection. The next `pull` of a Glimmer 1.5 export compares its SHA-256 with `main` on the Hub and downloads the files that changed.
 
 The canonical name is the default OpenAI model ID. Glimmer 1.0 sets `serving.model_id` for existing API clients. A release profile supplies the worker, tokenizer, tool parser and agent reasoning levels. A variant inherits the profile and can override individual fields, including its API ID. An empty `reasoning_efforts` list disables reasoning controls in agent launches.
 
