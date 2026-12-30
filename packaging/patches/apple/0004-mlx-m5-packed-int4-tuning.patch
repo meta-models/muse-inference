@@ -1,0 +1,616 @@
+# mlx: tune packed INT4 prefill stride, M=1 QMV, and M=7/8 group-major GEMM on Apple M5
+#
+# Three measured Apple M5 / NAX lifts (runtime-guarded to Apple M5 and
+# opt-out via ET_MLX_ENABLE_PACKED_INT4_TUNING=0):
+# - Pad INT8xINT4 affine prefill tile stride from BK + 16 to BK + 48 when
+#   BK == 128 (22.0 KiB / 22,528 B double-buffered, int8 elements, <= 32 KiB)
+#   to avoid threadgroup bank conflicts; updated in both
+#   packed_int4_linear_shaders.py and at runtime load for exported .pte files.
+# - Add a GS=256 M=1 QMV kernel using 16-byte uint4 loads (8 lanes per
+#   quant group) and exact FP16 magic-bias nibble unpacking (0x6400 | q).
+# - Add a Metal 4.0 MPP matmul2d<8, 64, 256> kernel over device half and
+#   device uint4b_format for M=7/8 large-N group-major packed_8da4w_helion_*
+#   matmuls (n >= 16384, n % 64 == 0, k % 256 == 0, k / 256 <= 64), guarded
+#   by __builtin_available(macOS 26.0, *), __HAVE_INT4B_FORMAT_TYPE__, and a
+#   one-time eager compile/eval probe with atomic fallback latch.
+#
+# Short-circuit exec_metal_kernel before compiling/caching the fallback
+# MetalKernelNode shader when a tuned override handles the dispatch.
+#
+diff --git a/backends/mlx/custom_kernel_ops/packed_int4_linear_shaders.py b/backends/mlx/custom_kernel_ops/packed_int4_linear_shaders.py
+index ef6a2e8..03d1427 100644
+--- a/backends/mlx/custom_kernel_ops/packed_int4_linear_shaders.py
++++ b/backends/mlx/custom_kernel_ops/packed_int4_linear_shaders.py
+@@ -122,7 +122,9 @@ using namespace mpp::tensor_ops;
+ INT8_INT4_AFFINE_GEMM = """
+     constexpr int GS = K / G;
+     constexpr int BK = GS < 128 ? GS : 128;
+-    constexpr int STRIDE = BK + 16;
++    // Pad rows to avoid threadgroup bank conflicts; BK + 48 keeps double-buffered
++    // storage at 22.0 KiB (22,528 B, <= 32 KiB).
++    constexpr int STRIDE = BK + (BK == 128 ? 48 : 16);
+     constexpr int CHUNKS = (BK + 63) / 64;
+     int M = 1;
+     for (int i = 0; i + 1 < x_ndim; ++i) M *= x_shape[i];
+diff --git a/backends/mlx/runtime/MLXInterpreter.h b/backends/mlx/runtime/MLXInterpreter.h
+index fbb0ad1..a67327d 100644
+--- a/backends/mlx/runtime/MLXInterpreter.h
++++ b/backends/mlx/runtime/MLXInterpreter.h
+@@ -11,6 +11,7 @@
+ #include "MLXCache.h"
+ #include "MLXExecutor.h"
+ #include "MLXFusedOps.h"
++#include "MLXPackedInt4Tuning.h"
+ 
+ #include <algorithm>
+ #include <limits>
+@@ -1448,11 +1449,67 @@ inline void exec_metal_kernel(
+         std::to_string(n.template_arg_values.size()) + ")");
+   }
+ 
++  // Resolve inputs
++  std::vector<array> inputs;
++  inputs.reserve(n.inputs.size());
++  for (const auto& tid : n.inputs) {
++    inputs.push_back(st.const_tensor_ref(tid));
++  }
++
++  // Resolve output shapes from flattened representation (lengths already
++  // validated)
++  std::vector<::mlx::core::Shape> output_shapes;
++  size_t flat_offset = 0;
++  for (int32_t len : n.output_shape_lengths) {
++    ::mlx::core::Shape shape;
++    for (int32_t j = 0; j < len; ++j) {
++      shape.push_back(resolve_int(n.output_shapes_flat[flat_offset++], st));
++    }
++    output_shapes.push_back(std::move(shape));
++  }
++
++  // Resolve output dtypes
++  std::vector<::mlx::core::Dtype> output_dtypes;
++  for (int32_t d : n.output_dtypes) {
++    output_dtypes.push_back(resolve_dtype(static_cast<int8_t>(d)));
++  }
++
++  // Fast Apple M5 overrides before compiling/caching the fallback kernel.
++  if (ops::packed_int4_tuning::enabled()) {
++    int ta_n = 0, ta_k = 0, ta_gs = 0;
++    for (size_t i = 0; i < n.template_arg_names.size(); ++i) {
++      if (n.template_arg_kinds[i] == 0) {
++        if (n.template_arg_names[i] == "N") ta_n = n.template_arg_values[i];
++        else if (n.template_arg_names[i] == "K") ta_k = n.template_arg_values[i];
++        else if (n.template_arg_names[i] == "GS") ta_gs = n.template_arg_values[i];
++      }
++    }
++    std::vector<array> tuned;
++    if (ops::packed_int4_tuning::try_qmv_m1(
++            n.name, inputs, output_shapes, output_dtypes, ta_n, ta_k, ta_gs, s, tuned)) {
++      for (size_t i = 0; i < tuned.size() && i < n.outputs.size(); ++i) {
++        st.set_tensor(n.outputs[i], std::move(tuned[i]));
++      }
++      return;
++    }
++#if defined(__APPLE__)
++    if (ops::packed_int4_tuning::try_lm_head_m7_m8(
++            n.name, n.input_names, inputs, output_shapes, output_dtypes, s, tuned)) {
++      for (size_t i = 0; i < tuned.size() && i < n.outputs.size(); ++i) {
++        st.set_tensor(n.outputs[i], std::move(tuned[i]));
++      }
++      return;
++    }
++#endif
++  }
++
+   auto node_it = st.metal_kernel_of_node.find(&n);
+   if (node_it == st.metal_kernel_of_node.end()) {
+     auto key = metal_kernel_key(n);
+     auto it = st.metal_kernels.find(key);
+     if (it == st.metal_kernels.end()) {
++      std::string src = n.source ? *n.source : std::string{};
++      src = ops::packed_int4_tuning::rewrite_prefill_stride(n.name, src);
+       it = st.metal_kernels
+                .emplace(
+                    std::move(key),
+@@ -1460,7 +1517,7 @@ inline void exec_metal_kernel(
+                        n.name,
+                        n.input_names,
+                        n.output_names,
+-                       n.source ? *n.source : std::string{},
++                       std::move(src),
+                        n.header ? *n.header : std::string{},
+                        n.ensure_row_contiguous,
+                        n.atomic_outputs))
+@@ -1470,13 +1527,6 @@ inline void exec_metal_kernel(
+   }
+   const auto& kernel_fn = *node_it->second;
+ 
+-  // Resolve inputs
+-  std::vector<array> inputs;
+-  inputs.reserve(n.inputs.size());
+-  for (const auto& tid : n.inputs) {
+-    inputs.push_back(st.const_tensor_ref(tid));
+-  }
+-
+   // Resolve grid and threadgroup (IntOrVid → int)
+   auto grid_ints = resolve_ints(n.grid, st);
+   auto tg_ints = resolve_ints(n.threadgroup, st);
+@@ -1493,24 +1543,6 @@ inline void exec_metal_kernel(
+   std::tuple<int, int, int> grid{grid_ints[0], grid_ints[1], grid_ints[2]};
+   std::tuple<int, int, int> threadgroup{tg_ints[0], tg_ints[1], tg_ints[2]};
+ 
+-  // Resolve output shapes from flattened representation (lengths already
+-  // validated)
+-  std::vector<::mlx::core::Shape> output_shapes;
+-  size_t flat_offset = 0;
+-  for (int32_t len : n.output_shape_lengths) {
+-    ::mlx::core::Shape shape;
+-    for (int32_t j = 0; j < len; ++j) {
+-      shape.push_back(resolve_int(n.output_shapes_flat[flat_offset++], st));
+-    }
+-    output_shapes.push_back(std::move(shape));
+-  }
+-
+-  // Resolve output dtypes
+-  std::vector<::mlx::core::Dtype> output_dtypes;
+-  for (int32_t d : n.output_dtypes) {
+-    output_dtypes.push_back(resolve_dtype(static_cast<int8_t>(d)));
+-  }
+-
+   // Resolve template args from parallel arrays (lengths already validated)
+   std::vector<std::pair<std::string, ::mlx::core::fast::TemplateArg>>
+       template_args;
+diff --git a/backends/mlx/runtime/MLXPackedInt4Tuning.h b/backends/mlx/runtime/MLXPackedInt4Tuning.h
+new file mode 100644
+index 0000000..de27b71
+--- /dev/null
++++ b/backends/mlx/runtime/MLXPackedInt4Tuning.h
+@@ -0,0 +1,448 @@
++/*
++ * Copyright (c) Meta Platforms, Inc. and affiliates.
++ * All rights reserved.
++ *
++ * This source code is licensed under the BSD-style license found in the
++ * LICENSE file in the root directory of this source tree.
++ */
++
++#pragma once
++
++// Runtime Metal kernel tuning for packed 8da4w INT4 linear ops on Apple Silicon
++// NAX GPUs (M5 family). Controlled by ET_MLX_ENABLE_PACKED_INT4_TUNING=0 to
++// fall back cleanly to the exact embedded .pte kernels.
++
++#include "MLXExecutor.h"
++
++#include <mlx/fast.h>
++#include <mlx/mlx.h>
++
++#include <atomic>
++#include <climits>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace executorch::backends::mlx::ops::packed_int4_tuning {
++
++inline bool enabled() {
++  static const bool on = [] {
++    const char* v = std::getenv("ET_MLX_ENABLE_PACKED_INT4_TUNING");
++    return v == nullptr || std::strcmp(v, "0") != 0;
++  }();
++  return on;
++}
++
++inline bool is_apple_m5_family() {
++  static const bool is_m5 = [] {
++    if (!::mlx::core::metal::is_available()) {
++      return false;
++    }
++    auto info = ::mlx::core::device_info(::mlx::core::Device::gpu);
++    auto it = info.find("device_name");
++    if (it == info.end() || !std::holds_alternative<std::string>(it->second)) {
++      return false;
++    }
++    const std::string& name = std::get<std::string>(it->second);
++    return name.find("Apple M5") != std::string::npos;
++  }();
++  return is_m5;
++}
++
++// Rewrites the prefill tile stride padding from BK + 16 to BK + 48 when
++// BK == 128 (2 * 64 * 176 = 22,528 B = 22.0 KiB threadgroup memory, <= 32 KiB
++// limit) to eliminate threadgroup bank conflicts on M5 NAX GPUs.
++inline std::string rewrite_prefill_stride(
++    std::string_view name,
++    std::string_view source) {
++  std::string out(source);
++  if (!enabled() || !is_apple_m5_family()) {
++    return out;
++  }
++  if (name.rfind("packed_int4_linear_prefill_matrix", 0) != 0) {
++    return out;
++  }
++  const std::string_view needle = "constexpr int STRIDE = BK + 16;";
++  const size_t pos = out.find(needle);
++  if (pos != std::string::npos) {
++    out.replace(
++        pos,
++        needle.size(),
++        "constexpr int STRIDE = BK + (BK == 128 ? 48 : 16);");
++  }
++  return out;
++}
++
++// Fast M=1 QMV for GS=256 using 16-byte uint4 loads (8 lanes = 1 exact quant
++// group of 256, 4 groups per simdgroup) and exact FP16 magic-bias nibble
++// unpacking (0x6400 | q - 1024.0h). Matches packed_int4_linear_qmv layout:
++//   x: [1, K] float16 (integer codes in [-127, 127])
++//   codes: [N, K/8] uint32 (even k in low nibble)
++//   scales, offsets: [N, K/256] float16 (row-major)
++//   s: [1] float32
++//   out: [1, N] bfloat16
++inline ::mlx::core::fast::CustomKernelFunction& qmv_m1_u4_kernel() {
++  static auto fn = ::mlx::core::fast::metal_kernel(
++      "et_packed_int4_qmv_m1_u4_gs256",
++      {"x", "codes", "scales", "offsets", "s"},
++      {"out"},
++      R"MSL(
++        const uint sg = simdgroup_index_in_threadgroup;
++        const uint lane = thread_index_in_simdgroup;
++        const uint g4 = lane >> 3;
++        const uint l8 = lane & 7;
++        const int n = int(threadgroup_position_in_grid.x) * 4 + int(sg);
++        if (n >= N) return;
++        const int ng = K >> 8;
++        const int k32 = K >> 5;
++        device const half4* x4 = reinterpret_cast<device const half4*>(x);
++        device const uint4* w4 = reinterpret_cast<device const uint4*>(codes) + size_t(n) * size_t(k32);
++        device const half* sc_row = scales + size_t(n) * size_t(ng);
++        device const half* off_row = offsets + size_t(n) * size_t(ng);
++        float acc = 0.0f;
++        for (int g = int(g4); g < ng; g += 4) {
++          const int xoff = (g << 6) + int(l8 << 3);
++          half4 a0 = x4[xoff + 0], a1 = x4[xoff + 1];
++          half4 a2 = x4[xoff + 2], a3 = x4[xoff + 3];
++          half4 a4 = x4[xoff + 4], a5 = x4[xoff + 5];
++          half4 a6 = x4[xoff + 6], a7 = x4[xoff + 7];
++          half4 xs4 = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
++          float xs = float((xs4.x + xs4.y) + (xs4.z + xs4.w));
++          uint4 v = w4[g * 8 + int(l8)];
++          half4 da = u4lo(v.x) * a0 + u4hi(v.x) * a1 + u4lo(v.y) * a2 + u4hi(v.y) * a3;
++          half4 db = u4lo(v.z) * a4 + u4hi(v.z) * a5 + u4lo(v.w) * a6 + u4hi(v.w) * a7;
++          float d = float((da.x + da.y) + (da.z + da.w)) + float((db.x + db.y) + (db.z + db.w));
++          acc = fma(d + xs * float(off_row[g]), float(sc_row[g]), acc);
++        }
++        float tot = simd_sum(acc);
++        if (lane == 0) {
++          out[n] = bfloat(tot * s[0]);
++        }
++      )MSL",
++      R"MSL(
++        #include <metal_stdlib>
++        using namespace metal;
++        static inline half4 u4lo(uint w) {
++          ushort4 u = ushort4(
++              ushort((w & 0x000Fu) | 0x6400u),
++              ushort(((w >> 4) & 0x000Fu) | 0x6400u),
++              ushort(((w >> 8) & 0x000Fu) | 0x6400u),
++              ushort(((w >> 12) & 0x000Fu) | 0x6400u));
++          return as_type<half4>(u) - half4(1024.0h);
++        }
++        static inline half4 u4hi(uint w) {
++          ushort4 u = ushort4(
++              ushort(((w >> 16) & 0x000Fu) | 0x6400u),
++              ushort(((w >> 20) & 0x000Fu) | 0x6400u),
++              ushort(((w >> 24) & 0x000Fu) | 0x6400u),
++              ushort(((w >> 28) & 0x000Fu) | 0x6400u));
++          return as_type<half4>(u) - half4(1024.0h);
++        }
++      )MSL",
++      /*ensure_row_contiguous=*/true,
++      /*atomic_outputs=*/false);
++  return fn;
++}
++
++inline bool try_qmv_m1(
++    std::string_view name,
++    const std::vector<::mlx::core::array>& inputs,
++    const std::vector<::mlx::core::Shape>& output_shapes,
++    const std::vector<::mlx::core::Dtype>& output_dtypes,
++    int N,
++    int K,
++    int GS,
++    ::mlx::core::StreamOrDevice s,
++    std::vector<::mlx::core::array>& results_out) {
++  if (!enabled() || !is_apple_m5_family()) {
++    return false;
++  }
++  if (name.rfind("packed_int4_linear_qmv", 0) != 0 || inputs.size() != 5 ||
++      output_shapes.size() != 1 || output_dtypes.size() != 1) {
++    return false;
++  }
++  if (GS != 256 || K <= 0 || N <= 0 || (K & 255) != 0 || (N & 3) != 0 ||
++      output_dtypes[0] != ::mlx::core::bfloat16) {
++    return false;
++  }
++  const auto& x = inputs[0];
++  const auto& codes = inputs[1];
++  const auto& scales = inputs[2];
++  const auto& offsets = inputs[3];
++  const auto& s_in = inputs[4];
++  if (x.dtype() != ::mlx::core::float16 || x.ndim() != 2 || x.shape(0) != 1 ||
++      x.shape(1) != K) {
++    return false;
++  }
++  const auto cd_dt = codes.dtype();
++  const bool codes_ok = codes.ndim() == 2 && codes.shape(0) == N &&
++      ((cd_dt == ::mlx::core::uint32 && codes.shape(1) == K / 8) ||
++       ((cd_dt == ::mlx::core::int16 || cd_dt == ::mlx::core::uint16) &&
++        codes.shape(1) == K / 4) ||
++       (cd_dt == ::mlx::core::uint8 && codes.shape(1) == K / 2));
++  if (!codes_ok ||
++      scales.dtype() != ::mlx::core::float16 || scales.ndim() != 2 ||
++      scales.shape(0) != N || scales.shape(1) != K / 256 ||
++      offsets.dtype() != ::mlx::core::float16 || offsets.ndim() != 2 ||
++      offsets.shape(0) != N || offsets.shape(1) != K / 256 ||
++      s_in.dtype() != ::mlx::core::float32 || s_in.size() != 1) {
++    return false;
++  }
++  const auto& out_shape = output_shapes[0];
++  if (out_shape.empty() || out_shape.back() != N) {
++    return false;
++  }
++  int64_t out_elems = 1;
++  for (auto dim : out_shape) {
++    if (dim <= 0 || out_elems > static_cast<int64_t>(N) / dim) {
++      return false;
++    }
++    out_elems *= dim;
++  }
++  if (out_elems != static_cast<int64_t>(N)) {
++    return false;
++  }
++  const int ntg = (N + 3) / 4;
++  results_out = qmv_m1_u4_kernel()(
++      inputs,
++      output_shapes,
++      output_dtypes,
++      {ntg * 128, 1, 1},
++      {128, 1, 1},
++      {{"N", N}, {"K", K}},
++      std::nullopt,
++      false,
++      s);
++  return true;
++}
++
++// Fast M=7/8 group-major packed 8da4w matmul (gs=256, n >= 16384, n % 64 == 0,
++// k % 256 == 0, k / 256 <= 64) using Metal 4.0 MPP matmul2d<8, 64, 256> over
++// device half x device uint4b_format. Matches any packed_8da4w_helion_* launch
++// with the 5-input group-major layout rather than hardcoding model dimensions.
++#if defined(__APPLE__)
++inline ::mlx::core::fast::CustomKernelFunction& lm_head_u4_m8_kernel() {
++  static auto fn = ::mlx::core::fast::metal_kernel(
++      "et_packed_8da4w_nax_u4_8x64_s4",
++      {"xq", "codes", "sc", "off", "s"},
++      {"out"},
++      R"MSL(
++        #if defined(__HAVE_INT4B_FORMAT_TYPE__)
++        const int n0 = int(threadgroup_position_in_grid.x) * 64;
++        const int ng = K >> 8;
++        const int k4h = K >> 2;
++        const int tid = int(thread_position_in_threadgroup.x);
++        // Compute per-group activation sums once in threadgroup memory (8 * ng floats).
++        threadgroup float xs_sh[8 * 64];
++        device const half4* xq4 = reinterpret_cast<device const half4*>(xq);
++        for (int idx = tid; idx < M_ACTUAL * ng; idx += 128) {
++          const int m = idx / ng;
++          const int g = idx - m * ng;
++          device const half4* xm = xq4 + size_t(m) * size_t(k4h) + size_t(g << 6);
++          half4 s4 = half4(0);
++          for (int j = 0; j < 64; ++j) s4 += xm[j];
++          xs_sh[m * ng + g] = float((s4.x + s4.y) + (s4.z + s4.w));
++        }
++        for (int idx = tid; idx < (8 - M_ACTUAL) * ng; idx += 128) {
++          xs_sh[(M_ACTUAL * ng) + idx] = 0.0f;
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        constexpr auto desc = matmul2d_descriptor(
++            8, 64, 256, false, true, false, matmul2d_descriptor::mode::multiply);
++        matmul2d<desc, execution_simdgroups<4>> op;
++        auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
++            const_cast<device half*>(xq), dextents<int32_t, 2>(K, 8));
++        auto tB = tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline>(
++            const_cast<device uint8_t*>(reinterpret_cast<device const uint8_t*>(codes)),
++            dextents<int32_t, 2>(K, N));
++        auto mC = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
++        auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
++        #pragma clang loop unroll(full)
++        for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
++
++        for (int g = 0; g < ng; ++g) {
++          auto mA = tA.slice(g * 256, 0);
++          auto mB = tB.slice(g * 256, n0);
++          op.run(mA, mB, mC);
++          #pragma clang loop unroll(full)
++          for (uint16_t i = 0; i < mC.get_capacity(); ++i) {
++            if (mC.is_valid_element(i)) {
++              auto idx = mC.get_multidimensional_index(i);
++              const int nr = n0 + int(idx[0]);
++              const int mr = int(idx[1]);
++              if (nr < N && mr < M_ACTUAL) {
++                const size_t gn = size_t(g) * size_t(N) + size_t(nr);
++                acc[i] = fma(mC[i] + xs_sh[mr * ng + g] * float(off[gn]), float(sc[gn]), acc[i]);
++              }
++            }
++          }
++        }
++        #pragma clang loop unroll(full)
++        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
++          if (acc.is_valid_element(i)) {
++            auto idx = acc.get_multidimensional_index(i);
++            const int nr = n0 + int(idx[0]);
++            const int mr = int(idx[1]);
++            if (mr < M_ACTUAL && nr < N) {
++              out[size_t(mr) * size_t(N) + size_t(nr)] = bfloat(acc[i] * s[mr]);
++            }
++          }
++        }
++        #else
++        #error "uint4b_format required"
++        #endif
++      )MSL",
++      R"MSL(
++        #include <metal_stdlib>
++        #if __METAL_VERSION__ >= 400
++        #include <metal_tensor>
++        #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
++        using namespace mpp::tensor_ops;
++        #endif
++        using namespace metal;
++      )MSL",
++      /*ensure_row_contiguous=*/true,
++      /*atomic_outputs=*/false);
++  return fn;
++}
++
++inline bool try_lm_head_m7_m8(
++    std::string_view name,
++    const std::vector<std::string>& input_names,
++    const std::vector<::mlx::core::array>& inputs,
++    const std::vector<::mlx::core::Shape>& output_shapes,
++    const std::vector<::mlx::core::Dtype>& output_dtypes,
++    ::mlx::core::StreamOrDevice s,
++    std::vector<::mlx::core::array>& results_out) {
++  if (!enabled() || !is_apple_m5_family()) {
++    return false;
++  }
++  if (__builtin_available(macOS 26.0, *)) {
++  } else {
++    return false;
++  }
++  if (name.rfind("packed_8da4w_helion_", 0) != 0 || inputs.size() != 5 ||
++      input_names.size() != inputs.size() || output_shapes.size() != 1 ||
++      output_dtypes.size() != 1 || output_dtypes[0] != ::mlx::core::bfloat16) {
++    return false;
++  }
++  int i_xq = -1, i_cd = -1, i_sc = -1, i_of = -1, i_s = -1;
++  for (size_t i = 0; i < input_names.size(); ++i) {
++    const auto& nm = input_names[i];
++    if (nm == "xq") i_xq = static_cast<int>(i);
++    else if (nm == "w16" || nm == "codes") i_cd = static_cast<int>(i);
++    else if (nm == "sc" || nm == "scale") i_sc = static_cast<int>(i);
++    else if (nm == "off" || nm == "offset") i_of = static_cast<int>(i);
++    else if (nm == "s") i_s = static_cast<int>(i);
++  }
++  if (i_xq < 0 || i_cd < 0 || i_sc < 0 || i_of < 0 || i_s < 0) {
++    return false;
++  }
++  if (inputs[i_xq].dtype() != ::mlx::core::float16 ||
++      inputs[i_sc].dtype() != ::mlx::core::float16 ||
++      inputs[i_of].dtype() != ::mlx::core::float16 ||
++      inputs[i_s].dtype() != ::mlx::core::float32 ||
++      inputs[i_xq].ndim() != 2 || inputs[i_sc].ndim() != 2 ||
++      inputs[i_of].ndim() != 2 || inputs[i_cd].ndim() != 2) {
++    return false;
++  }
++  const int64_t m64 = inputs[i_xq].shape(0);
++  const int64_t k64 = inputs[i_xq].shape(1);
++  const int64_t n64 = inputs[i_sc].shape(1);
++  if ((m64 != 7 && m64 != 8) || k64 <= 0 || (k64 & 255) != 0 ||
++      (k64 / 256) > 64 || n64 < 16384 || (n64 & 63) != 0 ||
++      n64 > static_cast<int64_t>(INT32_MAX) ||
++      k64 > static_cast<int64_t>(INT32_MAX)) {
++    return false;
++  }
++  const int m = static_cast<int>(m64);
++  const int k = static_cast<int>(k64);
++  const int n = static_cast<int>(n64);
++  const int ng = k / 256;
++  const auto cd_dt = inputs[i_cd].dtype();
++  const bool cd_ok = inputs[i_cd].shape(0) == n &&
++      (((cd_dt == ::mlx::core::int16 || cd_dt == ::mlx::core::uint16) &&
++        inputs[i_cd].shape(1) == k / 4) ||
++       (cd_dt == ::mlx::core::uint32 && inputs[i_cd].shape(1) == k / 8) ||
++       (cd_dt == ::mlx::core::uint8 && inputs[i_cd].shape(1) == k / 2));
++  if (inputs[i_sc].shape(0) != ng ||
++      inputs[i_of].shape(0) != ng || inputs[i_of].shape(1) != n ||
++      !cd_ok ||
++      inputs[i_s].size() < static_cast<size_t>(m) ||
++      output_shapes[0] != ::mlx::core::Shape{m, n}) {
++    return false;
++  }
++  static std::atomic<bool> unavailable{false};
++  static std::once_flag probe_flag;
++  if (unavailable.load(std::memory_order_acquire)) {
++    return false;
++  }
++  std::call_once(probe_flag, [&]() {
++#if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
++    try {
++      auto p_xq = ::mlx::core::zeros({8, 256}, ::mlx::core::float16);
++      auto p_cd = ::mlx::core::zeros({64, 64}, ::mlx::core::int16);
++      auto p_sc = ::mlx::core::zeros({1, 64}, ::mlx::core::float16);
++      auto p_of = ::mlx::core::zeros({1, 64}, ::mlx::core::float16);
++      auto p_s = ::mlx::core::zeros({8}, ::mlx::core::float32);
++      auto p_out = lm_head_u4_m8_kernel()(
++          {p_xq, p_cd, p_sc, p_of, p_s},
++          {::mlx::core::Shape{8, 64}},
++          {::mlx::core::bfloat16},
++          {128, 1, 1},
++          {128, 1, 1},
++          {{"M_ACTUAL", 8}, {"N", 64}, {"K", 256}},
++          std::nullopt,
++          false,
++          ::mlx::core::Device::gpu);
++      ::mlx::core::eval(p_out);
++    } catch (const std::exception&) {
++      unavailable.store(true, std::memory_order_release);
++    }
++#else
++    unavailable.store(true, std::memory_order_release);
++#endif
++  });
++  if (unavailable.load(std::memory_order_acquire)) {
++    return false;
++  }
++  const int gx = (n + 63) / 64;
++  // Pass an 8-row matrix to matmul2d<8, 64, 256> so row 7 stays in bounds.
++  ::mlx::core::array xq_in = inputs[i_xq];
++  if (m < 8) {
++    xq_in = ::mlx::core::pad(
++        xq_in,
++        std::vector<std::pair<int, int>>{{0, 8 - m}, {0, 0}},
++        ::mlx::core::array(0.0f, ::mlx::core::float16),
++        "constant",
++        s);
++  }
++#if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
++  try {
++#endif
++    results_out = lm_head_u4_m8_kernel()(
++        {xq_in, inputs[i_cd], inputs[i_sc], inputs[i_of], inputs[i_s]},
++        output_shapes,
++        output_dtypes,
++        {gx * 128, 1, 1},
++        {128, 1, 1},
++        {{"M_ACTUAL", m}, {"N", n}, {"K", k}},
++        std::nullopt,
++        false,
++        s);
++    return true;
++#if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
++  } catch (const std::exception&) {
++    unavailable.store(true, std::memory_order_release);
++    return false;
++  }
++#endif
++}
++#endif
++
++} // namespace executorch::backends::mlx::ops::packed_int4_tuning

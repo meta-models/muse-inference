@@ -1,0 +1,145 @@
+# mlx: add contiguous-row vec4 kernel for strided 2D/3D unary ops
+#
+# Add a gn4row_ vectorized unary kernel patch for contiguous-row slices
+# whose row stride is 4-element aligned (e.g. sliced attention output
+# gates), registered alongside existing MLX patches in CMakeLists.txt.
+#
+diff --git a/backends/mlx/CMakeLists.txt b/backends/mlx/CMakeLists.txt
+index 78385a9..c74641f 100644
+--- a/backends/mlx/CMakeLists.txt
++++ b/backends/mlx/CMakeLists.txt
+@@ -187,6 +187,7 @@ message(
+ # each patch file under patches/ for its rationale.
+ set(_mlx_patches
+     ${CMAKE_CURRENT_SOURCE_DIR}/patches/mlx_metal_sdk_per_platform.patch
++    ${CMAKE_CURRENT_SOURCE_DIR}/patches/mlx_fast_unary_strided.patch
+ )
+ 
+ # Prefer the preset's per-slice DEPLOYMENT_TARGET; fall back to the toolchain
+diff --git a/backends/mlx/patches/mlx_fast_unary_strided.patch b/backends/mlx/patches/mlx_fast_unary_strided.patch
+new file mode 100644
+index 0000000..0fc3654
+--- /dev/null
++++ b/backends/mlx/patches/mlx_fast_unary_strided.patch
+@@ -0,0 +1,121 @@
++diff --git a/mlx/backend/metal/jit_kernels.cpp b/mlx/backend/metal/jit_kernels.cpp
++index 84cdb68..dee6ad6 100644
++--- a/mlx/backend/metal/jit_kernels.cpp
+++++ b/mlx/backend/metal/jit_kernels.cpp
++@@ -89,6 +89,11 @@ MTL::ComputePipelineState* get_unary_kernel(
++         "gn1_" + lib_name, "unary_g", in_t, out_t, op, 1, "int");
++     kernel_source += get_template_definition(
++         "gn4large_" + lib_name, "unary_g", in_t, out_t, op, 4);
+++    if (in_type == out_type &&
+++        (in_type == float16 || in_type == float32 || in_type == bfloat16)) {
+++      kernel_source += get_template_definition(
+++          "gn4row_" + lib_name, "unary_g_row4", in_t, out_t, op);
+++    }
++     return kernel_source;
++   });
++   return d.get_kernel(kernel_name, lib);
++diff --git a/mlx/backend/metal/kernels/unary.h b/mlx/backend/metal/kernels/unary.h
++index db7be3d..88d6673 100644
++--- a/mlx/backend/metal/kernels/unary.h
+++++ b/mlx/backend/metal/kernels/unary.h
++@@ -61,3 +61,33 @@ template <
++     idx += xstride;
++   }
++ }
+++
+++template <typename T, typename U, typename Op>
+++[[kernel]] void unary_g_row4(
+++    device const T* in,
+++    device U* out,
+++    constant const int* in_shape,
+++    constant const int64_t* in_strides,
+++    device const int& ndim,
+++    uint3 index [[thread_position_in_grid]]) {
+++  const int64_t xshape = in_shape[ndim - 1];
+++  const int64_t yshape = in_shape[ndim - 2];
+++  const int64_t zshape = ndim > 2 ? in_shape[0] : 1;
+++  const int64_t col = int64_t(index.x) * 4;
+++  if (col >= xshape || int64_t(index.y) >= yshape ||
+++      int64_t(index.z) >= zshape) {
+++    return;
+++  }
+++  const int64_t row_off = int64_t(index.y) * in_strides[ndim - 2] +
+++      (ndim > 2 ? int64_t(index.z) * in_strides[0] : int64_t(0));
+++  const int64_t out_off =
+++      col + xshape * (int64_t(index.y) + yshape * int64_t(index.z));
+++  const vec<T, 4> x =
+++      *reinterpret_cast<device const vec<T, 4>*>(in + row_off + col);
+++  vec<U, 4> y;
+++  #pragma clang loop unroll(full)
+++  for (int i = 0; i < 4; ++i) {
+++    y[i] = static_cast<U>(Op()(x[i]));
+++  }
+++  *reinterpret_cast<device vec<U, 4>*>(out + out_off) = y;
+++}
++diff --git a/mlx/backend/metal/kernels/unary.metal b/mlx/backend/metal/kernels/unary.metal
++index 54a0f56..ae8d26c 100644
++--- a/mlx/backend/metal/kernels/unary.metal
+++++ b/mlx/backend/metal/kernels/unary.metal
++@@ -20,6 +20,9 @@
++   instantiate_unary_base(op, in_tname, out_tname, in_type, out_type)            \
++   instantiate_unary_work_per_thread(op, in_tname, out_tname, in_type, out_type)
++ 
+++#define instantiate_unary_row4(op, tname, type) \
+++  instantiate_kernel("gn4row_" #op #tname #tname, unary_g_row4, type, type, op)
+++
++ #define instantiate_unary_all_same(op, tname, type)   \
++   instantiate_unary_all(op, tname, tname, type, type)
++ 
++@@ -27,9 +30,12 @@
++   instantiate_unary_base(op, tname, tname, type, type)
++ 
++ #define instantiate_unary_float(op)                    \
++-  instantiate_unary_all_same(op, float16, half)        \
++-  instantiate_unary_all_same(op, float32, float)       \
++-  instantiate_unary_all_same(op, bfloat16, bfloat16_t)
+++  instantiate_unary_row4(op, float16, half)            \
+++  instantiate_unary_all_same(op, float16, half)        \
+++  instantiate_unary_row4(op, float32, float)           \
+++  instantiate_unary_all_same(op, float32, float)       \
+++  instantiate_unary_row4(op, bfloat16, bfloat16_t)     \
+++  instantiate_unary_all_same(op, bfloat16, bfloat16_t)
++ 
++ #define instantiate_unary_int(op)                   \
++   instantiate_unary_all_same(op, uint8, uint8_t)    \
++diff --git a/mlx/backend/metal/unary.cpp b/mlx/backend/metal/unary.cpp
++index 354f199..551448c 100644
++--- a/mlx/backend/metal/unary.cpp
+++++ b/mlx/backend/metal/unary.cpp
++@@ -47,10 +47,28 @@ void unary_op_gpu_inplace(
++     work_per_thread = get_work_per_thread(in.dtype(), in.data_size());
++     kernel_name = (large ? "v2" : (work_per_thread > 1 ? "vn" : "v"));
++   } else {
++-    work_per_thread = large ? 4 : 1;
++-    kernel_name = "gn" + std::to_string(work_per_thread);
++-    if (large) {
++-      kernel_name += "large";
+++    const bool is_float_same = in.dtype() == out.dtype() &&
+++        (in.dtype() == float16 || in.dtype() == float32 ||
+++         in.dtype() == bfloat16);
+++    const size_t align = 4 * size_of(in.dtype());
+++    const bool inner_vec4 = !large && is_float_same &&
+++        out.flags().row_contiguous && ndim >= 2 && ndim <= 3 &&
+++        strides[ndim - 1] == 1 && (shape[ndim - 1] % 4 == 0) &&
+++        (strides[ndim - 2] % 4 == 0) &&
+++        (ndim == 2 || (strides[0] % 4 == 0)) &&
+++        ((in.offset() % align) == 0) &&
+++        ((reinterpret_cast<uintptr_t>(in.buffer().raw_ptr()) % align) == 0) &&
+++        ((out.offset() % align) == 0) &&
+++        ((reinterpret_cast<uintptr_t>(out.buffer().raw_ptr()) % align) == 0);
+++    if (inner_vec4) {
+++      work_per_thread = 4;
+++      kernel_name = "gn4row";
+++    } else {
+++      work_per_thread = large ? 4 : 1;
+++      kernel_name = "gn" + std::to_string(work_per_thread);
+++      if (large) {
+++        kernel_name += "large";
+++      }
++     }
++   }
++   concatenate(kernel_name, "_", op, type_to_name(in), type_to_name(out));

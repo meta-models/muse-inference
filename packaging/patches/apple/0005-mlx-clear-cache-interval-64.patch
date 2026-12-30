@@ -1,0 +1,46 @@
+# muse-glimmer: raise default MLX clear_cache_interval from 1 to 64
+#
+# Clearing MLX's allocator cache on every execute() forces repeated Metal
+# buffer reallocation. Clear every 64 steps by default to keep resident
+# cache footprint bounded without per-step pool thrashing, with
+# ET_MLX_CLEAR_CACHE_INTERVAL override (0 disables periodic clearing).
+#
+diff --git a/examples/models/muse-glimmer/runtime/mlx_executor.cpp b/examples/models/muse-glimmer/runtime/mlx_executor.cpp
+index e893fbf..410fdd9 100644
+--- a/examples/models/muse-glimmer/runtime/mlx_executor.cpp
++++ b/examples/models/muse-glimmer/runtime/mlx_executor.cpp
+@@ -18,7 +18,10 @@
+ #include <executorch/extension/tensor/tensor_ptr_maker.h>
+ 
+ #include <algorithm>
++#include <cerrno>
++#include <climits>
+ #include <cmath>
++#include <cstdlib>
+ #include <exception>
+ #include <initializer_list>
+ #include <limits>
+@@ -431,8 +434,22 @@ bool MuseGlimmerMLXExecutor::initialize() {
+ #if ET_HAS_EXCEPTIONS
+   try {
+ #endif
++    // Clearing MLX's allocator cache on every execute() forces repeated Metal
++    // buffer reallocation; clearing every 64 steps keeps resident cache
++    // footprint bounded without per-step pool thrashing.
++    int clear_cache_interval = 64;
++    if (const char* env = std::getenv("ET_MLX_CLEAR_CACHE_INTERVAL")) {
++      char* endptr = nullptr;
++      errno = 0;
++      const long val = std::strtol(env, &endptr, 10);
++      if (endptr != env && *endptr == '\0' && errno == 0 && val >= 0 &&
++          val <= INT_MAX) {
++        clear_cache_interval = static_cast<int>(val);
++      }
++    }
+     runtime::BackendOptions<2> options;
+-    auto error = options.set_option(backends::mlx::kClearCacheIntervalKey, 1);
++    auto error = options.set_option(
++        backends::mlx::kClearCacheIntervalKey, clear_cache_interval);
+     if (error == Error::Ok) {
+       error = batching::load_method_with_cache(
+           *module_, kDecoder, kBackend, install_guard_, options);
