@@ -1,0 +1,1225 @@
+diff --git a/backends/mlx/runtime/MLXExecutor.h b/backends/mlx/runtime/MLXExecutor.h
+index 3a09e8c..029d6e1 100644
+--- a/backends/mlx/runtime/MLXExecutor.h
++++ b/backends/mlx/runtime/MLXExecutor.h
+@@ -174,6 +174,9 @@ struct ExecutionState {
+   // Init chain flag: when true, set_tensor allows writing to constants
+   bool is_init_chain{false};
+
++  // Number of matching Glimmer down projections submitted in this execution.
++  size_t glimmer_verify16_down_count{0};
++
+   // Logging context
+   size_t current_op_idx{0};
+   const char* current_op_name{nullptr};
+@@ -347,6 +350,7 @@ struct ExecutionState {
+   }
+
+   void reset() {
++    glimmer_verify16_down_count = 0;
+     // Clear per-execution tensors (inputs, outputs, temps)
+     // Constants and mutable buffers are not in this vector
+     for (auto& t : tensors) {
+diff --git a/backends/mlx/runtime/MLXInterpreter.h b/backends/mlx/runtime/MLXInterpreter.h
+index bc824ee..351a265 100644
+--- a/backends/mlx/runtime/MLXInterpreter.h
++++ b/backends/mlx/runtime/MLXInterpreter.h
+@@ -10,10 +10,16 @@
+
+ #include "MLXCache.h"
+ #include "MLXExecutor.h"
++#if defined(__APPLE__) && defined(__aarch64__) && defined(ET_MLX_ALLOW_CUSTOM_KERNEL_EXECUTION)
++#include "MLXMuseGlimmerDraftShortlist.h"
++#include "MLXMuseGlimmerQuant16.h"
++#include "MLXMuseGlimmerVerify16.h"
++#endif
+
+ #include <algorithm>
+ #include <limits>
+ #include <string_view>
++#include <utility>
+ #include <vector>
+
+ #include <mlx/array.h>
+@@ -1373,10 +1379,263 @@ inline std::string metal_kernel_key(const MetalKernelNode& n) {
+   return key;
+ }
+
++#if defined(__APPLE__) && defined(__aarch64__) && defined(ET_MLX_ALLOW_CUSTOM_KERNEL_EXECUTION)
++inline bool muse_glimmer_verify16_nax_enabled() {
++  static const bool enabled = [] {
++    const char* env = std::getenv("ET_MLX_MUSE_GLIMMER_VERIFY16_NAX");
++    return env != nullptr && std::strcmp(env, "1") == 0;
++  }();
++  return enabled;
++}
++
++inline bool muse_glimmer_verify16_nax_m5_max() {
++  static const bool is_m5_max = [] {
++    if (!::mlx::core::metal::is_nax_available()) {
++      return false;
++    }
++    const auto& info = ::mlx::core::device_info(Device::gpu);
++    auto it = info.find("device_name");
++    if (it == info.end()) {
++      return false;
++    }
++    const auto* name = std::get_if<std::string>(&it->second);
++    return name != nullptr && *name == "Apple M5 Max";
++  }();
++  return is_m5_max;
++}
++
++inline bool exec_muse_glimmer_quant16(
++    const MetalKernelNode& n,
++    const std::vector<array>& inputs,
++    const std::vector<Shape>& output_shapes,
++    const std::vector<Dtype>& output_dtypes,
++    ExecutionState& st,
++    StreamOrDevice stream,
++    const MetalKernelNode* next,
++    std::optional<array>* packed_activations) {
++  if (!muse_glimmer_verify16_nax_enabled() || !n.source || n.atomic_outputs ||
++      n.init_value.has_value()) {
++    return false;
++  }
++
++  const std::string_view name(n.name);
++  int k;
++  if (name == "packed_8da4w_helion_n6656_k19968_m16_l0") {
++    k = 19968;
++  } else if (name == "packed_8da4w_helion_n6656_k4096_m16_l0") {
++    k = 4096;
++  } else if (
++      name == "packed_8da4w_helion_n39936_k6656_m16_l0" ||
++      name == "packed_8da4w_helion_n8704_k6656_m16_l0" ||
++      name == "packed_8da4w_helion_n202048_k6656_m16_l0") {
++    k = 6656;
++  } else {
++    return false;
++  }
++  constexpr int rows = 16;
++  constexpr int group_size = 256;
++  const int groups = k / group_size;
++  static const std::vector<std::string> input_names{"x4"};
++  static const std::vector<std::string> output_names{"xq", "xs", "sx"};
++  if (!muse_glimmer_verify16_nax_m5_max() ||
++      n.source->find("_helion_w4a8_quant_groups_body(") == std::string::npos ||
++      n.input_names != input_names || n.output_names != output_names ||
++      inputs.size() != 1 || n.outputs.size() != 3 ||
++      output_shapes.size() != 3 || output_dtypes.size() != 3 ||
++      output_shapes[0] != Shape{rows, groups, 32, 8} ||
++      output_shapes[1] != Shape{rows, groups} ||
++      output_shapes[2] != Shape{rows} || output_dtypes[0] != int8 ||
++      output_dtypes[1] != float32 || output_dtypes[2] != float16 ||
++      inputs[0].dtype() != bfloat16 ||
++      (inputs[0].shape() != Shape{1, rows, k} &&
++       inputs[0].shape() != Shape{rows, k} &&
++       inputs[0].shape() != output_shapes[0])) {
++    return false;
++  }
++  static const auto kernel = fast::metal_kernel(
++      "muse_glimmer_verify16_quant",
++      input_names,
++      output_names,
++      kMuseGlimmerQuant16Source,
++      "",
++      /*ensure_row_contiguous=*/true,
++      /*atomic_outputs=*/false);
++  static const bool allow_packing = [] {
++    const char* flag = std::getenv("ET_MLX_MUSE_GLIMMER_PACK_ACTIVATIONS");
++    return flag == nullptr || std::strcmp(flag, "1") == 0;
++  }();
++  const bool packed = allow_packing && packed_activations && next &&
++      next->name.size() == name.size() && next->name.back() == '1' &&
++      std::string_view(next->name).substr(0, name.size() - 1) ==
++          name.substr(0, name.size() - 1) &&
++      next->inputs.size() >= 2 && next->inputs[1].idx == n.outputs[0].idx;
++  auto quant_shapes = output_shapes;
++  if (packed) {
++    quant_shapes[0] = Shape{groups, 8, 32, rows};
++  }
++  const int threads = k == 19968 ? 512 : 256;
++  auto outputs = kernel(
++      inputs,
++      quant_shapes,
++      output_dtypes,
++      {rows * 2 * threads, 1, 1},
++      {threads, 1, 1},
++      {{"K", k}, {"WARPS", threads / 32}, {"PACKED", packed}},
++      std::nullopt,
++      /*verbose=*/false,
++      stream);
++  if (packed) {
++    static const auto unpack = fast::metal_kernel(
++        "muse_glimmer_unpack_verify16_codes", {"packed"}, {"xq"},
++        kMuseGlimmerUnpackVerify16Codes);
++    static const bool logged = [] {
++      ET_LOG(Info, "Using M5 Max Glimmer packed INT8 activations");
++      return true;
++    }();
++    (void)logged;
++    *packed_activations = outputs[0];
++    // Only generic readers of this temporary need its logical row-major view.
++    outputs[0] = unpack(
++        {outputs[0]}, {output_shapes[0]}, {int8},
++        {rows * k / 8, 1, 1}, {256, 1, 1}, {{"K", k}},
++        std::nullopt, /*verbose=*/false, stream)[0];
++  }
++  for (size_t i = 0; i < outputs.size(); ++i) {
++    st.set_tensor(n.outputs[i], std::move(outputs[i]));
++  }
++  return true;
++}
++
++inline bool exec_muse_glimmer_verify16_nax(
++    const MetalKernelNode& n,
++    std::vector<array>& inputs,
++    const std::vector<Shape>& output_shapes,
++    const std::vector<Dtype>& output_dtypes,
++    ExecutionState& st,
++    StreamOrDevice stream,
++    const std::optional<array>& packed_activations) {
++  if (!muse_glimmer_verify16_nax_enabled() || !n.source || n.atomic_outputs) {
++    return false;
++  }
++
++  int channels;
++  int k = 6656;
++  int splits = 1;
++  if (n.name == "packed_8da4w_helion_n39936_k6656_m16_l1") {
++    channels = 39936;
++  } else if (n.name == "packed_8da4w_helion_n202048_k6656_m16_l1") {
++    channels = 202048;
++  } else if (n.name == "packed_8da4w_helion_n8704_k6656_m16_l1") {
++    channels = 8704;
++    splits = 2;
++  } else if (n.name == "packed_8da4w_helion_n6656_k4096_m16_l1") {
++    channels = 6656;
++    k = 4096;
++    splits = 2;
++  } else if (n.name == "packed_8da4w_helion_n6656_k19968_m16_l1") {
++    channels = 6656;
++    k = 19968;
++    splits = 3;
++  } else {
++    return false;
++  }
++
++  const bool split = splits > 1;
++  const char* source_marker = split ? "_helion_w4a8_i4_split_body("
++                                    : "_helion_w4a8_i4_bf16_body(";
++  if (n.source->find(source_marker) == std::string::npos) {
++    return false;
++  }
++  if (!muse_glimmer_verify16_nax_m5_max()) {
++    return false;
++  }
++
++  constexpr int rows = 16;
++  const int groups = k / 256;
++  static const std::vector<std::string> direct_inputs{
++      "wpt", "xq", "off", "xsq", "sc", "sx"};
++  static const std::vector<std::string> split_inputs{
++      "wpt", "xq", "off", "xsq", "sc"};
++  static const std::vector<std::string> direct_outputs{"out"};
++  static const std::vector<std::string> split_outputs{"part"};
++  const auto& input_names = split ? split_inputs : direct_inputs;
++  const auto& output_names = split ? split_outputs : direct_outputs;
++  if (inputs.size() != input_names.size() || n.input_names != input_names ||
++      output_shapes.size() != 1 || output_dtypes.size() != 1 ||
++      n.outputs.size() != 1 || n.output_names != output_names ||
++      output_dtypes[0] != (split ? float32 : bfloat16)) {
++    return false;
++  }
++  // Glimmer 1.5 Metal text export. Check layout as well as element count
++  // before reinterpreting packed words and activation tiles in Metal.
++  const auto& shape = output_shapes[0];
++  const bool output_shape_matches = split
++      ? shape == Shape{splits, rows, channels}
++      : shape == Shape{1, rows, channels} || shape == Shape{rows, channels};
++  if (!output_shape_matches || inputs[0].dtype() != uint32 ||
++      inputs[0].shape() != Shape{channels, k / 8} ||
++      inputs[1].dtype() != int8 || inputs[1].shape() != Shape{rows, groups, 32, 8} ||
++      inputs[2].dtype() != float16 || inputs[2].shape() != Shape{groups, channels} ||
++      inputs[3].dtype() != float32 || inputs[3].shape() != Shape{rows, groups} ||
++      inputs[4].dtype() != float16 || inputs[4].shape() != inputs[2].shape() ||
++      (!split && (inputs[5].dtype() != float16 || inputs[5].shape() != Shape{rows}))) {
++    return false;
++  }
++
++  const auto make_kernel = [&](const char* name, const char* output_source) {
++    ET_LOG(Info, "Using M5 Max NAX Glimmer 16-row kernel %s", name);
++    return fast::metal_kernel(
++        name,
++        input_names,
++        output_names,
++        std::string(kMuseGlimmerVerify16Source) + output_source,
++        kMuseGlimmerVerify16Header,
++        /*ensure_row_contiguous=*/true,
++        /*atomic_outputs=*/false);
++  };
++  const auto& kernel = [&]() -> decltype(auto) {
++    if (split) {
++      static const auto split_kernel = make_kernel(
++          "muse_glimmer_verify16_nax_int4_split",
++          kMuseGlimmerVerify16SplitOutput);
++      return (split_kernel);
++    }
++    static const auto direct_kernel = make_kernel(
++        "muse_glimmer_verify16_nax_int4",
++        kMuseGlimmerVerify16Output);
++    return (direct_kernel);
++  }();
++  const bool packed = packed_activations.has_value();
++  if (packed) {
++    inputs[1] = *packed_activations;
++  }
++  auto result = kernel(
++      inputs,
++      output_shapes,
++      output_dtypes,
++      {channels / 16 * 32, splits, 1},
++      {32, 1, 1},
++      {{"N", channels}, {"K", k}, {"SPLITS", splits}, {"PACKED", packed}},
++      n.init_value,
++      /*verbose=*/false,
++      stream);
++  // Submit the first six target blocks early. MLX can start their GPU work
++  // while the interpreter assembles the remaining layers of the lazy graph.
++  // Only the MLP down projection has K = 19968 in this export.
++  if (k == 19968 && ++st.glimmer_verify16_down_count == 6) {
++    ::mlx::core::async_eval(result);
++  }
++  st.set_tensor(n.outputs[0], std::move(result[0]));
++  return true;
++}
++#endif
++
+ inline void exec_metal_kernel(
+     const MetalKernelNode& n,
+     ExecutionState& st,
+-    StreamOrDevice s) {
++    StreamOrDevice s,
++    const MetalKernelNode* next = nullptr,
++    std::optional<array>* packed_activations = nullptr) {
+ #ifndef ET_MLX_ALLOW_CUSTOM_KERNEL_EXECUTION
+   throw std::runtime_error(
+       "MetalKernelNode: custom kernel execution is disabled. "
+@@ -1527,6 +1786,20 @@ inline void exec_metal_kernel(
+     template_args.push_back({n.template_arg_names[i], std::move(arg)});
+   }
+
++#if defined(__APPLE__) && defined(__aarch64__)
++  auto previous_activations = packed_activations
++      ? std::exchange(*packed_activations, std::nullopt)
++      : std::nullopt;
++  if (to_stream(s).device.type == Device::gpu &&
++      (exec_muse_glimmer_quant16(
++           n, inputs, output_shapes, output_dtypes, st, s,
++           next, packed_activations) ||
++       exec_muse_glimmer_verify16_nax(
++           n, inputs, output_shapes, output_dtypes, st, s, previous_activations))) {
++    return;
++  }
++#endif
++
+   // Invoke the kernel
+   auto results = kernel_fn(
+       inputs,
+@@ -2351,6 +2624,140 @@ inline void exec_argpartition(
+   st.set_tensor(n.out, argpartition(x, kth, n.axis, s));
+ }
+
++#if defined(__APPLE__) && defined(__aarch64__) && defined(ET_MLX_ALLOW_CUSTOM_KERNEL_EXECUTION)
++inline bool muse_glimmer_draft_shortlist_enabled(StreamOrDevice stream) {
++  static const bool enabled = [] {
++    const char* flag = std::getenv("ET_MLX_MUSE_GLIMMER_DRAFT_SHORTLIST");
++    return flag == nullptr ? muse_glimmer_verify16_nax_enabled()
++                           : std::strcmp(flag, "1") == 0;
++  }();
++  return enabled && to_stream(stream).device.type == Device::gpu &&
++      muse_glimmer_verify16_nax_m5_max();
++}
++
++inline bool muse_glimmer_draft_slice(
++    const SliceNode& n,
++    Tid input,
++    int64_t start,
++    int64_t stop,
++    int32_t step) {
++  const auto equals = [](const auto& value, int64_t expected) {
++    const auto* literal = std::get_if<int64_t>(&value);
++    return literal && *literal == expected;
++  };
++  return n.x.idx == input.idx && n.step == step && equals(n.axis, -1) &&
++      equals(n.start, start) && equals(n.stop, stop);
++}
++
++inline std::optional<array> exec_muse_glimmer_draft_shortlist(
++    const std::vector<Instruction>& chain,
++    size_t i,
++    ExecutionState& st,
++    StreamOrDevice stream) {
++  if (!st.program || i + 5 >= chain.size() ||
++      chain[i + 1].op != OpCode::SLICE || chain[i + 2].op != OpCode::SORT ||
++      chain[i + 3].op != OpCode::SLICE ||
++      chain[i + 4].op != OpCode::ARG_PARTITION ||
++      chain[i + 5].op != OpCode::SLICE) {
++    return std::nullopt;
++  }
++  const auto& values = std::get<PartitionNode>(chain[i].node);
++  const auto& tail = std::get<SliceNode>(chain[i + 1].node);
++  const auto& sorted = std::get<SortNode>(chain[i + 2].node);
++  const auto& reversed = std::get<SliceNode>(chain[i + 3].node);
++  const auto& indices = std::get<ArgPartitionNode>(chain[i + 4].node);
++  const auto& ids = std::get<SliceNode>(chain[i + 5].node);
++  const auto* value_kth = std::get_if<int64_t>(&values.kth);
++  const auto* index_kth = std::get_if<int64_t>(&indices.kth);
++  if (values.x.idx != indices.x.idx || values.axis != -1 ||
++      indices.axis != -1 || !value_kth || *value_kth != -16 || !index_kth ||
++      *index_kth != -16 || values.out.idx < st.mutable_buffer_end ||
++      indices.out.idx < st.mutable_buffer_end ||
++      values.out.idx == indices.out.idx ||
++      !muse_glimmer_draft_slice(tail, values.out, -16, 202048, 1) ||
++      sorted.x.idx != tail.out.idx || sorted.axis != -1 ||
++      !muse_glimmer_draft_slice(reversed, sorted.out, 15, -17, -1) ||
++      !muse_glimmer_draft_slice(ids, indices.out, -16, 202048, 1)) {
++    return std::nullopt;
++  }
++  // Both partitions must read the same logits even when slots are recycled
++  // and a threshold evaluation releases the original array descriptor.
++  if (values.x.idx == values.out.idx || values.x.idx == tail.out.idx ||
++      values.x.idx == sorted.out.idx || values.x.idx == reversed.out.idx) {
++    return std::nullopt;
++  }
++  // A preceding IF disables the whole-chain last-use table in DFlash2.
++  // In this top-level call, require a straight-line suffix with only the
++  // production and tail slice of each partition result.
++  size_t value_refs = 0;
++  size_t index_refs = 0;
++  for (size_t j = i; j < chain.size(); ++j) {
++    const auto& instr = chain[j];
++    if (instr.op == OpCode::IF || instr.op == OpCode::SCAN) {
++      return std::nullopt;
++    }
++    for_each_tid(instr, [&](Tid id) {
++      value_refs += id.idx == values.out.idx;
++      index_refs += id.idx == indices.out.idx;
++    });
++  }
++  if (value_refs != 2 || index_refs != 2) {
++    return std::nullopt;
++  }
++  // A temporary exposed through the program's output map must retain its
++  // full vocabulary shape even when the rest of the graph only reads a slice.
++  for (const auto& slot : st.program->output_map) {
++    if (slot.slot_type == SlotType::TensorSlot &&
++        (slot.idx == values.out.idx || slot.idx == indices.out.idx)) {
++      return std::nullopt;
++    }
++  }
++  const auto& logits = st.const_tensor_ref(values.x);
++  if (logits.dtype() != float32 || logits.ndim() != 3 || logits.shape(0) != 1 ||
++      logits.shape(1) < 1 || logits.shape(1) > 15 ||
++      logits.shape(2) != 202048) {
++    return std::nullopt;
++  }
++  static const auto kernel = [] {
++    ET_LOG(Info, "Using M5 Max Glimmer draft top-16 selection");
++    return fast::metal_kernel(
++        "muse_glimmer_draft_top16",
++        {"input"},
++        {"output"},
++        kMuseGlimmerDraftShortlistSource,
++        kMuseGlimmerDraftShortlistHeader);
++  }();
++  constexpr int tile = 128;
++  constexpr int k = 16;
++  const int rows = logits.shape(1);
++  int size = logits.shape(2);
++  auto order = reshape(logits, {rows, size}, stream);
++  bool first = true;
++  do {
++    const int chunks = (size + tile - 1) / tile;
++    size = chunks * k;
++    const bool final = chunks == 1;
++    const Shape shape = final ? Shape{1, rows, k} : Shape{rows, size, 2};
++    order = kernel(
++        {order},
++        {shape},
++        {uint32},
++        {(chunks + 3) / 4 * 128, rows, 1},
++        {128, 1, 1},
++        {{"FIRST", first}, {"FINAL", final}},
++        std::nullopt,
++        false,
++        stream)[0];
++    first = false;
++  } while (size != k);
++
++  // Feed the existing slices with compact ascending arrays. Each slice selects
++  // the final 16 entries, which are already the whole compact array.
++  st.set_tensor(values.out, take_along_axis(logits, order, -1, stream));
++  return order;
++}
++#endif
++
+ } // namespace ops
+
+ class Interpreter {
+@@ -2437,6 +2844,15 @@ class Interpreter {
+       last_use = &st.temp_last_use[chain_idx];
+     }
+
++#if defined(__APPLE__) && defined(__aarch64__) && defined(ET_MLX_ALLOW_CUSTOM_KERNEL_EXECUTION)
++    const bool use_draft_shortlist = !accumulate_only && !st.is_init_chain &&
++        chain_idx == prog.main_chain_idx &&
++        prog.num_inputs() == 5 && prog.num_outputs() == 2 &&
++        ops::muse_glimmer_draft_shortlist_enabled(stream);
++    std::optional<::mlx::core::array> shortlist_order;
++    size_t shortlist_argpartition_idx = chain.size();
++    std::optional<Tensor> packed_activations;
++#endif
+     size_t idx = 0;
+     for (const auto& instr : chain) {
+       st.begin_op(idx, op_name(instr.op));
+@@ -2445,6 +2861,29 @@ class Interpreter {
+             prog, std::get<ScanNode>(instr.node), st, stream, pending_bytes);
+       } else if (instr.op == OpCode::IF) {
+         exec_if(prog, std::get<IfNode>(instr.node), st, stream, pending_bytes);
++#if defined(__APPLE__) && defined(__aarch64__) && defined(ET_MLX_ALLOW_CUSTOM_KERNEL_EXECUTION)
++      } else if (use_draft_shortlist && instr.op == OpCode::PARTITION) {
++        shortlist_order = ops::exec_muse_glimmer_draft_shortlist(
++            chain, idx, st, stream);
++        if (shortlist_order) {
++          shortlist_argpartition_idx = idx + 4;
++        } else {
++          dispatch(instr, st, stream);
++        }
++      } else if (shortlist_order && idx == shortlist_argpartition_idx) {
++        const auto& indices = std::get<ArgPartitionNode>(instr.node);
++        st.set_tensor(indices.out, std::move(*shortlist_order));
++        shortlist_order.reset();
++      } else if (instr.op == OpCode::METAL_KERNEL) {
++        const MetalKernelNode* next = nullptr;
++        // A whole-state evaluation could materialize the unused unpack.
++        if (threshold == 0 && idx + 1 < chain.size()) {
++          next = std::get_if<MetalKernelNode>(&chain[idx + 1].node);
++        }
++        ops::exec_metal_kernel(
++            std::get<MetalKernelNode>(instr.node), st, stream,
++            next, &packed_activations);
++#endif
+       } else {
+         dispatch(instr, st, stream);
+       }
+diff --git a/backends/mlx/runtime/MLXMuseGlimmerDraftShortlist.h b/backends/mlx/runtime/MLXMuseGlimmerDraftShortlist.h
+new file mode 100644
+index 0000000..e112461
+--- /dev/null
++++ b/backends/mlx/runtime/MLXMuseGlimmerDraftShortlist.h
+@@ -0,0 +1,92 @@
++/*
++ * Copyright (c) Meta Platforms, Inc. and affiliates.
++ * All rights reserved.
++ *
++ * This source code is licensed under the BSD-style license found in the
++ * LICENSE file in the root directory of this source tree.
++ */
++
++#pragma once
++
++namespace executorch::backends::mlx::ops {
++
++// Sort keys numerically, with signed zeros equal and NaNs after infinity.
++// MLX's ascending merge sort is stable, so its reversed shortlist prefers
++// higher vocabulary IDs on ties.
++inline constexpr const char* kMuseGlimmerDraftShortlistHeader = R"metal(
++#include <metal_stdlib>
++using namespace metal;
++
++inline uint score_key(uint bits) {
++    const uint magnitude = bits & 0x7fffffff;
++    if (magnitude > 0x7f800000) return 0xffffffff;
++    if (magnitude == 0) return 0x80000000;
++    return (bits & 0x80000000) ? ~bits : bits ^ 0x80000000;
++}
++
++inline bool less_key(uint2 a, uint2 b) {
++    return a.x < b.x || (a.x == b.x && a.y < b.y);
++}
++)metal";
++
++inline constexpr const char* kMuseGlimmerDraftShortlistSource = R"metal(
++    const uint lane = thread_index_in_simdgroup;
++    const uint chunk = 4 * threadgroup_position_in_grid.x + simdgroup_index_in_threadgroup;
++    const uint row = threadgroup_position_in_grid.y;
++    const uint n = input_shape[1];
++    const uint chunks = (n + 128 - 1) / 128;
++    if (chunk >= chunks) return;
++
++    constexpr uint entries_per_lane = 4;
++    uint2 best[entries_per_lane];
++    #pragma clang loop unroll(full)
++    for (uint i = 0; i < entries_per_lane; ++i) {
++        const uint column = chunk * 128 + 32 * i + lane;
++        best[i] = uint2(0, 0);
++        if (column < n) {
++            if constexpr (FIRST) {
++                best[i] = uint2(score_key(as_type<uint>(input[row * n + column])), column);
++            } else {
++                const uint pos = 2 * (row * n + column);
++                best[i] = uint2(input[pos], input[pos + 1]);
++            }
++        }
++    }
++
++    // Each SIMD group selects its 16 largest keys using a bitonic sorting network.
++    #pragma clang loop unroll(full)
++    for (uint width = 2; width <= 128; width *= 2) {
++        #pragma clang loop unroll(full)
++        for (uint stride = width / 2; stride > 0; stride /= 2) {
++            uint2 next[entries_per_lane];
++            #pragma clang loop unroll(full)
++            for (uint i = 0; i < entries_per_lane; ++i) {
++                const uint column = 32 * i + lane;
++                uint2 other;
++                if (stride >= 32) {
++                    other = best[i ^ (stride / 32)];
++                } else {
++                    other = uint2(
++                        simd_shuffle_xor(best[i].x, ushort(stride)),
++                        simd_shuffle_xor(best[i].y, ushort(stride)));
++                }
++                const bool wants_max = ((column & width) == 0) == ((column & stride) == 0);
++                next[i] = (less_key(best[i], other) == wants_max) ? other : best[i];
++            }
++            #pragma clang loop unroll(full)
++            for (uint i = 0; i < entries_per_lane; ++i) best[i] = next[i];
++        }
++    }
++
++    if (lane < 16) {
++        const uint pos = (row * chunks + chunk) * 16 + lane;
++        if constexpr (FINAL) {
++            output[row * 16 + 15 - lane] = best[0].y;
++        } else {
++            output[2 * pos] = best[0].x;
++            output[2 * pos + 1] = best[0].y;
++        }
++    }
++)metal";
++
++} // namespace executorch::backends::mlx::ops
+diff --git a/backends/mlx/runtime/MLXMuseGlimmerQuant16.h b/backends/mlx/runtime/MLXMuseGlimmerQuant16.h
+new file mode 100644
+index 0000000..df51397
+--- /dev/null
++++ b/backends/mlx/runtime/MLXMuseGlimmerQuant16.h
+@@ -0,0 +1,85 @@
++/*
++ * Copyright (c) Meta Platforms, Inc. and affiliates.
++ * All rights reserved.
++ *
++ * This source code is licensed under the BSD-style license found in the
++ * LICENSE file in the root directory of this source tree.
++ */
++
++#pragma once
++
++namespace executorch::backends::mlx::ops {
++
++// Each half of a row finds the same maximum, then quantizes disjoint groups.
++// Duplicate reads keep the GPU occupied without adding a buffer or a dispatch.
++inline constexpr const char* kMuseGlimmerQuant16Source = R"metal(
++    constexpr uint groups = K / 256;
++    const uint row = threadgroup_position_in_grid.x / 2;
++    const uint partition = threadgroup_position_in_grid.x % 2;
++    const uint lane = thread_index_in_simdgroup;
++    const uint sg = simdgroup_index_in_threadgroup;
++    const uint i = row * K + lane * 8;
++    const device ushort4* source = (const device ushort4*)(x4 + i);
++    // Nonnegative BF16 values sort by their unsigned encoding. NaNs sort
++    // above infinity and are converted to a canonical float NaN below.
++    uint local = 0;
++    for (uint g = sg; g < groups; g += WARPS) {
++        ushort4 a = source[g * 64];
++        ushort4 b = source[g * 64 + 1];
++        ushort4 v = max(a & ushort4(0x7fff), b & ushort4(0x7fff));
++        local = max(local, uint(max(max(v.x, v.y), max(v.z, v.w))));
++    }
++    uint warp_max = simd_max(local);
++    threadgroup uint maxima[WARPS];
++    if (lane == 0) maxima[sg] = warp_max;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    uint bits = simd_max(lane < WARPS ? maxima[lane] : 0u);
++    float maximum = as_type<float>(bits << 16);
++    float amax = maximum * 0.007874015748031496f;
++    half hs = half(bits > 0x7f80u ? NAN : max(amax, 5.960464477539063e-08f));
++    float scale = float(hs);
++    if (thread_index_in_threadgroup == 0 && partition == 0) sx[row] = hs;
++
++    const device bfloat4* input = (const device bfloat4*)source;
++    const uint mma_lane = ((row & 4) << 2) | ((row & 3) << 1) |
++        (lane & 1) | ((lane & 2) << 2);
++    // Order the codes by quantization group, K tile, and SIMD lane.
++    device char4* output = (device char4*)xq + (PACKED
++        ? (lane / 4 * 32 + mma_lane) * 4 + row / 8
++        : i / 4);
++    for (uint g = sg + WARPS * partition; g < groups; g += WARPS * 2) {
++        float4 a = rint(float4(input[g * 64]) / float4(scale));
++        float4 b = rint(float4(input[g * 64 + 1]) / float4(scale));
++        a = select(clamp(a, -127.f, 127.f), float4(NAN), isnan(a));
++        b = select(clamp(b, -127.f, 127.f), float4(NAN), isnan(b));
++        if constexpr (PACKED) {
++            const char4 qa = char4(a), qb = char4(b);
++            output[g * 1024] = char4(qa.xz, qb.xz);
++            output[g * 1024 + 2] = char4(qa.yw, qb.yw);
++        } else {
++            output[g * 64] = char4(a);
++            output[g * 64 + 1] = char4(b);
++        }
++        float sum = simd_sum(dot(a + b, float4(1.f)));
++        if (lane == 0) xs[row * groups + g] = sum;
++    }
++)metal";
++
++// Restore eight logical codes for a consumer outside the packed projection.
++inline constexpr const char* kMuseGlimmerUnpackVerify16Codes = R"metal(
++    const uint i = thread_position_in_grid.x;
++    const uint row = i / (K / 8);
++    const uint g = i / 32 % (K / 256);
++    const uint chunk = i / 4 % 8;
++    const uint block = i % 4;
++    const uint lane = ((row & 4) << 2) | ((row & 3) << 1) |
++        (block & 1) | ((block & 2) << 2);
++    const uint4 codes = ((device const uint4*)packed)[g * 256 + chunk * 32 + lane];
++    const char4 even = as_type<char4>(row < 8 ? codes.x : codes.y);
++    const char4 odd = as_type<char4>(row < 8 ? codes.z : codes.w);
++    ((device uint2*)xq)[i] = uint2(
++        as_type<uint>(char4(even.x, odd.x, even.y, odd.y)),
++        as_type<uint>(char4(even.z, odd.z, even.w, odd.w)));
++)metal";
++
++} // namespace executorch::backends::mlx::ops
+diff --git a/backends/mlx/runtime/MLXMuseGlimmerVerify16.h b/backends/mlx/runtime/MLXMuseGlimmerVerify16.h
+new file mode 100644
+index 0000000..2312a6b
+--- /dev/null
++++ b/backends/mlx/runtime/MLXMuseGlimmerVerify16.h
+@@ -0,0 +1,134 @@
++/*
++ * Copyright (c) Meta Platforms, Inc. and affiliates.
++ * All rights reserved.
++ *
++ * This source code is licensed under the BSD-style license found in the
++ * LICENSE file in the root directory of this source tree.
++ */
++
++#pragma once
++
++namespace executorch::backends::mlx::ops {
++
++inline constexpr const char* kMuseGlimmerVerify16Header = R"metal(
++#include <metal_stdlib>
++#include <metal_tensor>
++#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
++using namespace metal;
++using namespace mpp::tensor_ops;
++)metal";
++
++// Read the model's existing INT4 weights, INT8 activation codes, and group
++// sums. One SIMD group computes each channel tile in ascending K order.
++inline constexpr const char* kMuseGlimmerVerify16Source = R"metal(
++    device const uchar* packed = (device const uchar*)wpt;
++    const uint3 group = threadgroup_position_in_grid;
++    const uint lane = thread_index_in_simdgroup;
++    constexpr int G = 256;
++    constexpr int M = 16;
++    constexpr int BN = 16;
++    // Pad each channel to separate adjacent rows across memory banks.
++    constexpr int stride = G + 16;
++    constexpr int n_elements = 16 * BN / 32;
++    constexpr auto desc = matmul2d_descriptor(
++        16, BN, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
++    matmul2d<desc, execution_simdgroup> mm;
++    using Weight = tensor<threadgroup int8_t, extents<int, 32, BN>, tensor_inline>;
++    auto a = mm.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
++    auto dot = mm.template get_destination_cooperative_tensor<
++        metal::remove_addrspace_t<decltype(a)>, Weight, int>();
++    threadgroup uint4 staging[BN * stride / 16];
++    threadgroup int8_t* tile = (threadgroup int8_t*)staging;
++    uint n0 = group.x * BN;
++    // M5 SIMD lanes own two sets of eight rows, with K interleaved.
++    uint xm = ((lane >> 2) & 4) | ((lane >> 1) & 3);
++    uint xc = (lane & 8) * 2 + (lane & 1) * 8;
++    device const char4* input = (device const char4*)(xq + xm * K + xc);
++    const uint first_column = (lane % (G / 32)) * 32;
++    const uint first_row = lane / (G / 32);
++    float acc[n_elements] = {};
++    constexpr uint groups_per_split = K / G / SPLITS;
++    for (uint g = group.y * groups_per_split;
++         g < (group.y + 1) * groups_per_split; ++g) {
++        #pragma clang loop unroll(full)
++        for (uint i = 0; i < n_elements; ++i) dot[i] = 0;
++        simdgroup_barrier(mem_flags::mem_threadgroup);
++        #pragma clang loop unroll(full)
++        for (uint r = 0; r < BN; r += 32 * 32 / G) {
++            const uint row = first_row + r;
++            const uint4 word = ((device const uint4*)packed)[((n0+row)*K + g*G+first_column)/32];
++            threadgroup uint4* dst = (threadgroup uint4*)(tile + row * stride + first_column);
++            // Expand even and odd nibbles into separate signed-byte vectors.
++            dst[0] = ((word & 0x0f0f0f0fu) + 0x78787878u) ^ 0x80808080u;
++            dst[1] = (((word >> 4)&0x0f0f0f0fu) + 0x78787878u) ^ 0x80808080u;
++        }
++        simdgroup_barrier(mem_flags::mem_threadgroup);
++        #pragma clang loop unroll(full)
++        for (uint kk = 0; kk < G; kk += 32) {
++            char4 lo0, lo1, hi0, hi1;
++            if constexpr (PACKED) {
++                const device uint4* packed_input = (device const uint4*)xq + lane;
++                const uint4 p = packed_input[g * G + kk];
++                lo0 = as_type<char4>(p.x);
++                lo1 = as_type<char4>(p.y);
++                hi0 = as_type<char4>(p.z);
++                hi1 = as_type<char4>(p.w);
++            } else {
++                device const char4* src = input + (g*G+kk)/4;
++                char4 p0 = src[0], p1 = src[1], p2 = src[2*K], p3 = src[2*K+1];
++                // Top and bottom eight rows each supply even and odd lanes.
++                lo0 = char4(p0.xz,p1.xz);
++                hi0 = char4(p0.yw,p1.yw);
++                lo1 = char4(p2.xz,p3.xz);
++                hi1 = char4(p2.yw,p3.yw);
++            }
++            #pragma clang loop unroll(full)
++            for (uint c = 0; c < 4; ++c) {
++                a[c] = lo0[c];
++                a[4+c] = lo1[c];
++                a[8+c] = hi0[c];
++                a[12+c] = hi1[c];
++            }
++            Weight w(tile + kk, extents<int, 32, BN>(), array<int, 2>{1, stride});
++            mm.run(a, w, dot);
++        }
++        #pragma clang loop unroll(full)
++        for (uint i = 0; i < n_elements; ++i) {
++            auto c = dot.get_multidimensional_index(i);
++            if (c[1] < M) {
++                const uint coeff = g*N + n0+c[0];
++                float qsum = xsq[c[1]*(K/G)+g];
++                float udot = float(dot[i]) + 8.f*qsum;
++                // Match the exported FP32 rounding at each arithmetic step.
++                const float correction = qsum * float(off[coeff]);
++                const float affine = udot + correction;
++                const float scaled = affine * float(sc[coeff]);
++                acc[i] += scaled;
++            }
++        }
++    }
++)metal";
++
++inline constexpr const char* kMuseGlimmerVerify16Output = R"metal(
++    #pragma clang loop unroll(full)
++    for (uint i = 0; i < n_elements; ++i) {
++        auto c = dot.get_multidimensional_index(i);
++        if (c[1] < M) {
++            out[c[1]*N+n0+c[0]] = bfloat(acc[i] * float(sx[c[1]]));
++        }
++    }
++)metal";
++
++// Preserve the exported split boundaries and write FP32 partials so the
++// existing reduction applies the activation scale at the original point.
++inline constexpr const char* kMuseGlimmerVerify16SplitOutput = R"metal(
++    #pragma clang loop unroll(full)
++    for (uint i = 0; i < n_elements; ++i) {
++        auto c = dot.get_multidimensional_index(i);
++        if (c[1] < M) {
++            part[(group.y*M+c[1])*N+n0+c[0]] = acc[i];
++        }
++    }
++)metal";
++
++} // namespace executorch::backends::mlx::ops
+diff --git a/backends/mlx/test/mlx_metal_kernel_reuse_test.cpp b/backends/mlx/test/mlx_metal_kernel_reuse_test.cpp
+index b1d73e7..3cb65a0 100644
+--- a/backends/mlx/test/mlx_metal_kernel_reuse_test.cpp
++++ b/backends/mlx/test/mlx_metal_kernel_reuse_test.cpp
+@@ -18,6 +18,8 @@
+
+ #include <gtest/gtest.h>
+
++#include <cstring>
++#include <limits>
+ #include <memory>
+ #include <set>
+ #include <string>
+@@ -54,12 +56,14 @@ MetalKernelNode make_node(const char* source, uint32_t out) {
+   return n;
+ }
+
++#ifdef ET_MLX_ALLOW_CUSTOM_KERNEL_EXECUTION
+ Instruction make_instruction(MetalKernelNode node) {
+   Instruction instr;
+   instr.op = OpCode::METAL_KERNEL;
+   instr.node = std::move(node);
+   return instr;
+ }
++#endif
+
+ } // namespace
+
+@@ -152,3 +156,351 @@ TEST(MLXMetalKernelReuse, KeyCoversEveryKernelField) {
+   launch.output_shape_lengths = {2};
+   EXPECT_EQ(ops::metal_kernel_key(launch), ops::metal_kernel_key(base));
+ }
++
++#if defined(__APPLE__) && defined(__aarch64__) && defined(ET_MLX_ALLOW_CUSTOM_KERNEL_EXECUTION)
++namespace {
++
++std::vector<Instruction> draft_shortlist_chain() {
++  return {
++      {OpCode::PARTITION, PartitionNode{Tid{0}, Tid{1}, int64_t{-16}, -1}},
++      {OpCode::SLICE,
++       SliceNode{Tid{1}, Tid{2}, int64_t{-1}, int64_t{-16}, int64_t{202048}, 1}},
++      {OpCode::SORT, SortNode{Tid{2}, Tid{3}, -1}},
++      {OpCode::SLICE,
++       SliceNode{Tid{3}, Tid{4}, int64_t{-1}, int64_t{15}, int64_t{-17}, -1}},
++      {OpCode::ARG_PARTITION,
++       ArgPartitionNode{Tid{0}, Tid{5}, int64_t{-16}, -1}},
++      {OpCode::SLICE,
++       SliceNode{Tid{5}, Tid{6}, int64_t{-1}, int64_t{-16}, int64_t{202048}, 1}},
++  };
++}
++
++TEST(MLXGlimmerShortlist, RejectsEscapingOrMismatchedPartitions) {
++  namespace mx = ::mlx::core;
++  MLXProgram program;
++  program.num_input_tensors = 1;
++  program.num_temp_tensors = 7;
++  ConstantData constants;
++  MutableBufferData buffers;
++  ExecutionState state;
++  program.instruction_chains = {draft_shortlist_chain()};
++  auto attempt = [&](int vocab = 202048) {
++    state.bind(program, constants, buffers);
++    state.set_tensor(Tid{0}, mx::zeros({1, 1, vocab}, mx::float32));
++    return ops::exec_muse_glimmer_draft_shortlist(
++        program.instruction_chains[0], 0, state, {});
++  };
++  program.output_map.push_back({5, SlotType::TensorSlot});
++  EXPECT_FALSE(attempt());
++  program.output_map.clear();
++  auto& chain = program.instruction_chains[0];
++  chain.push_back({OpCode::IF, IfNode{}});
++  EXPECT_FALSE(attempt());
++  chain.pop_back();
++  chain.push_back({OpCode::SORT, SortNode{Tid{1}, Tid{7}, -1}});
++  EXPECT_FALSE(attempt());
++  chain.pop_back();
++  std::get<SliceNode>(chain[5].node).start = int64_t{-17};
++  EXPECT_FALSE(attempt());
++  chain = draft_shortlist_chain();
++  std::get<SortNode>(chain[2].node).x = Tid{7};
++  EXPECT_FALSE(attempt());
++  chain = draft_shortlist_chain();
++  std::get<SliceNode>(chain[3].node).out = Tid{0};
++  EXPECT_FALSE(attempt());
++  chain = draft_shortlist_chain();
++  EXPECT_FALSE(attempt(1024));
++}
++
++TEST(MLXGlimmerShortlist, RecycledLogitsUseTheNewIndices) {
++  namespace mx = ::mlx::core;
++  if (!ops::muse_glimmer_draft_shortlist_enabled(mx::Device::gpu)) {
++    GTEST_SKIP() << "requires the M5 Max shortlist opt-in";
++  }
++  MLXProgram program;
++  program.num_input_tensors = 5;
++  program.num_output_tensors = 2;
++  program.num_temp_tensors = 4;
++  for (uint32_t i = 0; i < 5; ++i) {
++    program.input_map.push_back({i, SlotType::TensorSlot});
++  }
++  program.output_map = {{5, SlotType::TensorSlot}, {6, SlotType::TensorSlot}};
++  program.instruction_chains = {{
++      {OpCode::PARTITION, PartitionNode{Tid{0}, Tid{7}, int64_t{-16}, -1}},
++      {OpCode::SLICE,
++       SliceNode{Tid{7}, Tid{8}, int64_t{-1}, int64_t{-16}, int64_t{202048}, 1}},
++      {OpCode::SORT, SortNode{Tid{8}, Tid{9}, -1}},
++      {OpCode::SLICE,
++       SliceNode{Tid{9}, Tid{0}, int64_t{-1}, int64_t{15}, int64_t{-17}, -1}},
++      {OpCode::ARG_PARTITION,
++       ArgPartitionNode{Tid{0}, Tid{10}, int64_t{-16}, -1}},
++      {OpCode::SLICE,
++       SliceNode{Tid{10}, Tid{6}, int64_t{-1}, int64_t{-16}, int64_t{202048}, 1}},
++  }};
++  ConstantData constants;
++  MutableBufferData buffers;
++  ExecutionState state;
++  state.bind(program, constants, buffers);
++  state.set_tensor(
++      Tid{0}, mx::reshape(mx::arange(202048, mx::float32), {1, 1, 202048}));
++  Interpreter interpreter;
++  interpreter.set_eval_threshold_bytes(1);
++  interpreter.run(program, state, mx::Device::gpu);
++  auto ids = mx::contiguous(state.const_tensor_ref(Tid{6}));
++  mx::eval(ids);
++  ASSERT_EQ(ids.size(), 16u);
++  for (uint32_t i = 0; i < 16; ++i) {
++    EXPECT_EQ(ids.data<uint32_t>()[i], 15 - i);
++  }
++}
++
++TEST(MLXGlimmerShortlist, MatchesStablePartitionOnTiesAndSpecialValues) {
++  namespace mx = ::mlx::core;
++  if (!ops::muse_glimmer_verify16_nax_m5_max()) {
++    GTEST_SKIP() << "requires M5 Max with NAX";
++  }
++  MLXProgram program;
++  program.num_input_tensors = 1;
++  program.num_temp_tensors = 6;
++  ConstantData constants;
++  MutableBufferData buffers;
++  ExecutionState state;
++  program.instruction_chains = {draft_shortlist_chain()};
++  state.bind(program, constants, buffers);
++  const auto& chain = program.instruction_chains[0];
++  constexpr int vocab = 202048;
++  for (int rows : {1, 7, 15}) {
++    std::vector<float> input(rows * vocab);
++    for (int i = 0; i < rows * vocab; ++i) {
++      input[i] = i < vocab ? (i % 2 ? -0.0f : 0.0f) : float(i % 23);
++    }
++    if (rows > 1) {
++      input[vocab] = std::numeric_limits<float>::quiet_NaN();
++      input[vocab + 1] = std::numeric_limits<float>::infinity();
++      input[vocab + 2] = -std::numeric_limits<float>::infinity();
++    }
++    auto x = mx::array(input.data(), {1, rows, vocab}, mx::float32);
++    state.set_tensor(Tid{0}, x);
++    auto order = ops::exec_muse_glimmer_draft_shortlist(chain, 0, state, {});
++    ASSERT_TRUE(order);
++    auto values = state.const_tensor_ref(Tid{1});
++    auto expected_ids = mx::contiguous(mx::slice(
++        mx::argpartition(x, -16, -1), {0, 0, -16}, {1, rows, vocab}));
++    auto expected_values = mx::contiguous(mx::slice(
++        mx::partition(x, -16, -1), {0, 0, -16}, {1, rows, vocab}));
++    mx::eval(*order, values, expected_ids, expected_values);
++    ASSERT_EQ(order->shape(), expected_ids.shape());
++    ASSERT_EQ(values.shape(), expected_values.shape());
++    EXPECT_EQ(0, std::memcmp(order->data<uint32_t>(), expected_ids.data<uint32_t>(),
++                             expected_ids.nbytes()));
++    EXPECT_EQ(0, std::memcmp(values.data<float>(), expected_values.data<float>(),
++                             expected_values.nbytes()));
++  }
++}
++
++} // namespace
++#endif
++
++#if defined(__APPLE__) && defined(__aarch64__) && defined(ET_MLX_ALLOW_CUSTOM_KERNEL_EXECUTION)
++namespace {
++
++namespace packed_mx = ::mlx::core;
++constexpr int kPackedTestRows = 16;
++constexpr Tid kPackedTestCodes{1};
++constexpr Tid kPackedTestSums{2};
++constexpr Tid kPackedTestScales{3};
++constexpr Tid kPackedTestProjection{7};
++
++MetalKernelNode packed_test_quantizer(const char* name, int width) {
++  MetalKernelNode node{};
++  node.name = name;
++  node.source = std::make_shared<const std::string>(
++      "// _helion_w4a8_quant_groups_body(");
++  node.inputs = {Tid{0}};
++  node.outputs = {kPackedTestCodes, kPackedTestSums, kPackedTestScales};
++  node.grid = {int64_t{1}, int64_t{1}, int64_t{1}};
++  node.threadgroup = node.grid;
++  node.input_names = {"x4"};
++  node.output_names = {"xq", "xs", "sx"};
++  node.ensure_row_contiguous = true;
++  const int64_t groups = width / 256;
++  node.output_shapes_flat = {
++      int64_t{kPackedTestRows}, groups, int64_t{32}, int64_t{8},
++      int64_t{kPackedTestRows}, groups, int64_t{kPackedTestRows}};
++  node.output_shape_lengths = {4, 2, 1};
++  node.output_dtypes = {
++      static_cast<int8_t>(ScalarType::Char),
++      static_cast<int8_t>(ScalarType::Float),
++      static_cast<int8_t>(ScalarType::Half)};
++  return node;
++}
++
++packed_mx::array packed_test_input(int width) {
++  std::vector<float> values(kPackedTestRows * width);
++  // Keep one zero row and vary codes across the other rows, groups and lanes.
++  for (int i = width; i < kPackedTestRows * width; ++i) {
++    uint32_t bits = uint32_t(i + 1) * 0x9e3779b9u;
++    bits ^= bits >> 16;
++    values[i] = (int(bits % 2047) - 1023) * ((i / width + 1) / 64.0f);
++  }
++  return packed_mx::astype(
++      packed_mx::array(values.data(), {1, kPackedTestRows, width}, packed_mx::float32),
++      packed_mx::bfloat16,
++      packed_mx::Device::gpu);
++}
++
++void expect_packed_test_bytes(
++    const packed_mx::array& actual,
++    const packed_mx::array& expected) {
++  ASSERT_EQ(actual.shape(), expected.shape());
++  ASSERT_EQ(actual.dtype(), expected.dtype());
++  EXPECT_EQ(
++      0,
++      std::memcmp(
++          actual.data<uint8_t>(), expected.data<uint8_t>(), expected.nbytes()));
++}
++
++class MLXGlimmerPackedActivations : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    if (!ops::muse_glimmer_verify16_nax_m5_max()) {
++      GTEST_SKIP() << "requires M5 Max with NAX";
++    }
++    if (!ops::muse_glimmer_verify16_nax_enabled()) {
++      GTEST_SKIP() << "requires ET_MLX_MUSE_GLIMMER_VERIFY16_NAX=1";
++    }
++    const char* pack = std::getenv("ET_MLX_MUSE_GLIMMER_PACK_ACTIVATIONS");
++    if (pack != nullptr && std::strcmp(pack, "1") != 0) {
++      GTEST_SKIP() << "requires packed activations";
++    }
++    program.num_input_tensors = 1;
++    program.num_temp_tensors = 7;
++    state.bind(program, constants, buffers);
++  }
++
++  MLXProgram program;
++  ConstantData constants;
++  MutableBufferData buffers;
++  ExecutionState state;
++};
++
++TEST_F(MLXGlimmerPackedActivations, RejectedProjectionReadsLogicalCodes) {
++  const packed_mx::Device gpu(packed_mx::Device::gpu);
++  const std::pair<int, const char*> cases[] = {
++      {4096, "packed_8da4w_helion_n6656_k4096_m16_l0"},
++      {6656, "packed_8da4w_helion_n8704_k6656_m16_l0"},
++      {19968, "packed_8da4w_helion_n6656_k19968_m16_l0"},
++  };
++  for (const auto& [width, name] : cases) {
++    SCOPED_TRACE(width);
++    // The state caches kernels by node address. Rebind before using new nodes.
++    state.bind(program, constants, buffers);
++    state.set_tensor(Tid{0}, packed_test_input(width));
++    const auto quant = packed_test_quantizer(name, width);
++    MetalKernelNode projection{};
++    projection.name = quant.name;
++    projection.name.back() = '1';
++    // The matching name and code input trigger packing. The source marker
++    // check rejects this projection, so the generic kernel reads the unpack.
++    projection.source = std::make_shared<const std::string>(
++        "uint i = thread_position_in_grid.x; codes[i] = xq[i];");
++    projection.inputs = {Tid{0}, kPackedTestCodes};
++    projection.outputs = {kPackedTestProjection};
++    projection.grid = {int64_t{kPackedTestRows * width}, int64_t{1}, int64_t{1}};
++    projection.threadgroup = {int64_t{256}, int64_t{1}, int64_t{1}};
++    projection.input_names = {"unused", "xq"};
++    projection.output_names = {"codes"};
++    projection.ensure_row_contiguous = true;
++    projection.output_shapes_flat = {int64_t{kPackedTestRows * width}};
++    projection.output_shape_lengths = {1};
++    projection.output_dtypes = {static_cast<int8_t>(ScalarType::Char)};
++
++    ops::exec_metal_kernel(quant, state, gpu);
++    auto expected_codes = state.const_tensor_ref(kPackedTestCodes);
++    auto expected_sums = state.const_tensor_ref(kPackedTestSums);
++    auto expected_scales = state.const_tensor_ref(kPackedTestScales);
++
++    std::optional<packed_mx::array> packed;
++    ops::exec_metal_kernel(quant, state, gpu, &projection, &packed);
++    ASSERT_TRUE(packed.has_value());
++    EXPECT_EQ(packed->shape(), (packed_mx::Shape{width / 256, 8, 32, kPackedTestRows}));
++    auto codes = state.const_tensor_ref(kPackedTestCodes);
++    auto sums = state.const_tensor_ref(kPackedTestSums);
++    auto scales = state.const_tensor_ref(kPackedTestScales);
++    EXPECT_EQ(codes.status(), packed_mx::array::unscheduled);
++    ops::exec_metal_kernel(projection, state, gpu, nullptr, &packed);
++    EXPECT_FALSE(packed.has_value());
++    auto fallback = state.const_tensor_ref(kPackedTestProjection);
++    packed_mx::eval(fallback);
++    ASSERT_TRUE(codes.is_available());
++
++    auto expected_fallback =
++        packed_mx::reshape(expected_codes, {kPackedTestRows * width}, gpu);
++    packed_mx::eval(expected_fallback, expected_sums, expected_scales, sums, scales);
++    expect_packed_test_bytes(fallback, expected_fallback);
++    expect_packed_test_bytes(codes, expected_codes);
++    expect_packed_test_bytes(sums, expected_sums);
++    expect_packed_test_bytes(scales, expected_scales);
++  }
++}
++
++TEST_F(MLXGlimmerPackedActivations, SecondReaderAfterPackedProjection) {
++  const packed_mx::Device gpu(packed_mx::Device::gpu);
++  constexpr int width = 4096;
++  constexpr int channels = 6656;
++  constexpr int splits = 2;
++  constexpr int groups = width / 256;
++  const auto quant =
++      packed_test_quantizer("packed_8da4w_helion_n6656_k4096_m16_l0", width);
++  state.set_tensor(Tid{0}, packed_test_input(width));
++  state.set_tensor(Tid{4}, packed_mx::full(
++      {channels, width / 8}, uint32_t{0x93b5d7f1}, packed_mx::uint32, gpu));
++  state.set_tensor(Tid{5}, packed_mx::full(
++      {groups, channels}, 0.5f, packed_mx::float16, gpu));
++  state.set_tensor(Tid{6}, packed_mx::full(
++      {groups, channels}, 0.125f, packed_mx::float16, gpu));
++  MetalKernelNode projection{};
++  projection.name = quant.name;
++  projection.name.back() = '1';
++  projection.source = std::make_shared<const std::string>(
++      "// _helion_w4a8_i4_split_body(\n"
++      "part[thread_position_in_grid.x] = -1000000.f;");
++  projection.inputs = {Tid{4}, kPackedTestCodes, Tid{5}, kPackedTestSums, Tid{6}};
++  projection.outputs = {kPackedTestProjection};
++  projection.grid = {
++      int64_t{splits * kPackedTestRows * channels}, int64_t{1}, int64_t{1}};
++  projection.threadgroup = {int64_t{256}, int64_t{1}, int64_t{1}};
++  projection.input_names = {"wpt", "xq", "off", "xsq", "sc"};
++  projection.output_names = {"part"};
++  projection.ensure_row_contiguous = true;
++  projection.output_shapes_flat = {
++      int64_t{splits}, int64_t{kPackedTestRows}, int64_t{channels}};
++  projection.output_shape_lengths = {3};
++  projection.output_dtypes = {static_cast<int8_t>(ScalarType::Float)};
++
++  ops::exec_metal_kernel(quant, state, gpu);
++  auto expected_codes = state.const_tensor_ref(kPackedTestCodes);
++  ops::exec_metal_kernel(projection, state, gpu);
++  auto expected_projection = state.const_tensor_ref(kPackedTestProjection);
++
++  std::optional<packed_mx::array> packed;
++  ops::exec_metal_kernel(quant, state, gpu, &projection, &packed);
++  ASSERT_TRUE(packed.has_value());
++  auto codes = state.const_tensor_ref(kPackedTestCodes);
++  ops::exec_metal_kernel(projection, state, gpu, nullptr, &packed);
++  EXPECT_FALSE(packed.has_value());
++  auto result = state.const_tensor_ref(kPackedTestProjection);
++  packed_mx::eval(result, expected_projection);
++  EXPECT_EQ(expected_projection.data<float>()[0], 0.0f);
++  expect_packed_test_bytes(result, expected_projection);
++  EXPECT_EQ(codes.status(), packed_mx::array::unscheduled);
++
++  auto reader = packed_mx::astype(codes, packed_mx::int16, gpu);
++  auto expected_reader =
++      packed_mx::astype(expected_codes, packed_mx::int16, gpu);
++  packed_mx::eval(reader, expected_reader);
++  expect_packed_test_bytes(reader, expected_reader);
++}
++
++} // namespace
++#endif

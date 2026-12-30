@@ -1,0 +1,81 @@
+diff --git a/mlx/backend/common/custom_kernel.cpp b/mlx/backend/common/custom_kernel.cpp
+index 8d80ce1..ecfbbf4 100644
+--- a/mlx/backend/common/custom_kernel.cpp
++++ b/mlx/backend/common/custom_kernel.cpp
+@@ -371,7 +371,7 @@ CustomKernelFunction metal_kernel(
+         std::make_shared<CustomKernel>(
+             s,
+             std::move(kernel_name),
+-            kernel_source,
++            std::string{},
+             source_hash,
+             grid,
+             threadgroup,
+@@ -381,7 +381,10 @@ CustomKernelFunction metal_kernel(
+             std::vector<ScalarArg>{},
+             false,
+             0,
+-            compile_options.serialize()),
++            compile_options.serialize(),
++            // Keep the cache alive with the primitive. Its immutable map
++            // entry remains valid even when the map rehashes.
++            std::shared_ptr<const std::string>(cache, &kernel_source)),
+         std::move(inputs));
+   };
+ }
+diff --git a/mlx/backend/metal/custom_kernel.cpp b/mlx/backend/metal/custom_kernel.cpp
+index 06162a9..0ac9512 100644
+--- a/mlx/backend/metal/custom_kernel.cpp
++++ b/mlx/backend/metal/custom_kernel.cpp
+@@ -50,7 +50,9 @@ void CustomKernel::eval_gpu(
+   std::string lib_name =
+       fmt::format("{}_{:x}_{}", name_, source_hash_, compile_options_);
+   auto lib = d.get_library(
+-      lib_name, compile_options_, [this] { return metal::utils() + source_; });
++      lib_name, compile_options_, [this] {
++        return metal::utils() + kernel_source();
++      });
+   auto kernel = d.get_kernel(name_, lib);
+   auto& compute_encoder = metal::get_command_encoder(s);
+   compute_encoder.set_compute_pipeline_state(kernel);
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 7c2b1bf..7caf016 100644
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -519,10 +519,12 @@ class CustomKernel : public Primitive {
+       std::vector<ScalarArg> scalar_arguments,
+       bool is_precompiled,
+       int shared_memory,
+-      CompileOptions::Data compile_options = {})
++      CompileOptions::Data compile_options = {},
++      std::shared_ptr<const std::string> cached_source = nullptr)
+       : Primitive(stream),
+         name_(std::move(name)),
+         source_(std::move(source)),
++        cached_source_(std::move(cached_source)),
+         source_hash_(source_hash),
+         grid_(grid),
+         threadgroup_(threadgroup),
+@@ -546,7 +548,7 @@ class CustomKernel : public Primitive {
+   auto state() const {
+     return std::make_tuple(
+         name_,
+-        source_,
++        kernel_source(),
+         source_hash_,
+         grid_,
+         threadgroup_,
+@@ -560,8 +562,13 @@ class CustomKernel : public Primitive {
+   }
+
+  private:
++  const std::string& kernel_source() const {
++    return cached_source_ ? *cached_source_ : source_;
++  }
++
+   std::string name_;
+   std::string source_;
++  std::shared_ptr<const std::string> cached_source_;
+   size_t source_hash_;
+   std::tuple<int, int, int> grid_;
+   std::tuple<int, int, int> threadgroup_;
