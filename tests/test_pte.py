@@ -108,6 +108,7 @@ def test_context_limit_reads_the_declared_constant(tmp_path, context_pte, text_p
     model = tmp_path / "model.pte"
     for data, expected in [
         (context_pte(876544), 876544),
+        (context_pte(2**33), 2**33),
         (extended_program(context_pte(1048576), 0), 1048576),
         (text_pte, None),  # Declares no limit.
         (context_pte(0), None), (context_pte(-1), None),
@@ -120,10 +121,10 @@ def test_context_limit_reads_the_declared_constant(tmp_path, context_pte, text_p
 
 
 @pytest.mark.parametrize("pos,replacement", [
-    (103, b"\x03"),             # The value is a Bool, not an Int.
-    (72, b"\x02\x00\x00\x00"),  # Two outputs.
-    (76, b"\x01\x00\x00\x00"),  # Output index past the values.
-    (84, b"\xff" * 4),          # Value offset outside the program.
+    (87, b"\x03"),              # The value is a Bool, not an Int.
+    (52, b"\x02\x00\x00\x00"),  # Two outputs.
+    (56, b"\x02\x00\x00\x00"),  # Output index past the values.
+    (68, b"\xff" * 4),          # Value offset outside the program.
 ])
 def test_malformed_context_constant_is_no_limit(tmp_path, context_pte, pos, replacement):
     data = bytearray(context_pte(876544))

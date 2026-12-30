@@ -361,7 +361,10 @@ def main(argv: list[str] | None = None) -> int:
             # An explicit context is never lowered: the worker rejects one the export cannot hold.
             limit = context_limit(model)
             if limit is not None and limit < settings.context:
-                update = " Run pull again with --force to check for a newer export." if pulled else ""
+                update = (
+                    " To get the current export, repeat the pull command you used, including any --variant, "
+                    "with --force. That downloads the whole export again."
+                ) if pulled else ""
                 print(
                     f"This export supports a context of at most {limit} tokens; using that instead of the "
                     f"default {settings.context}.{update}",
