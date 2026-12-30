@@ -16,11 +16,13 @@ import httpx
 from huggingface_hub import (
     CacheNotFound,
     HfApi,
+    ModelInfo,
     hf_hub_download,
     scan_cache_dir,
     snapshot_download,
     try_to_load_from_cache,
 )
+from huggingface_hub import constants as hub_constants
 from huggingface_hub.errors import (
     GatedRepoError,
     LocalEntryNotFoundError,
@@ -53,7 +55,7 @@ except ImportError:
     HubHTTPError = httpx.HTTPError
 
 
-# How long pull waits for the Hub before it uses a complete download as it is.
+# Timeout of each connection and read when pull checks the Hub for a newer export.
 HUB_CHECK_SECONDS = 10
 
 
@@ -331,8 +333,31 @@ def _local_export(source: ModelSource, *, allow_partial: bool = False) -> tuple[
         # A pull fetches only the files an export lists, and huggingface_hub 2.x calls such a snapshot
         # incomplete. Then look the listed files up one by one; nothing else in the repository matters.
         snapshot = _cached_snapshot(source, allow_partial=allow_partial) if source.files is not None else None
-        if snapshot is None:
-            return None
+    local = _snapshot_export(source, snapshot) if snapshot is not None else None
+    if not _follows_release_branch(source) or (_is_complete(local) and _cached_source(source, snapshot)):
+        return local
+    # Updating one variant, or an interrupted update of this one, moves the cached main away from
+    # an export that is still complete in the snapshot it was verified in.
+    verified = (_snapshot_export(source, path) for path in _verified_snapshots(source))
+    return next((export for export in verified if _is_complete(export)), local)
+
+
+def _is_complete(local: tuple[Path, list[Path]] | None) -> bool:
+    return local is not None and all(path.is_file() for path in local[1])
+
+
+def _verified_snapshots(source: ModelSource) -> list[Path]:
+    """Cached snapshots that hold a verified copy of a release-branch export, last verified first."""
+    snapshots = Path(hub_constants.HF_HUB_CACHE) / f"models--{source.repo_id.replace('/', '--')}" / "snapshots"
+    if not snapshots.is_dir():
+        return []
+    receipts = {path: _release_receipt(source, path) for path in snapshots.iterdir()}
+    verified = [path for path in receipts if _cached_source(source, path) is not None]
+    return sorted(verified, key=lambda path: receipts[path].stat().st_mtime_ns, reverse=True)
+
+
+def _snapshot_export(source: ModelSource, snapshot: Path) -> tuple[Path, list[Path]] | None:
+    """An export's model file and all its files in one snapshot, whether or not each is there."""
     directory = snapshot / source.directory
     if source.files is None:
         # Older/custom catalogs discover filenames online. Still expose their cached files.
@@ -679,52 +704,51 @@ def _cached_source(source: ModelSource, snapshot: Path) -> ModelSource | None:
     return source.model_copy(update={"sha256": digests})
 
 
-def _is_current(cached: ModelSource, source: ModelSource) -> bool:
-    """Whether a verified download of a release-branch export still has the Hub's files.
+def _newer_release(cached: ModelSource, source: ModelSource) -> ModelInfo | None:
+    """The Hub's main when its files differ from a verified download, or None to use the download.
 
     A complete download stays usable when the Hub cannot say: offline, or with no digest to compare."""
     if not _follows_release_branch(source):
-        return True  # A pinned commit or digest does not move.
-    reason = "the Hub lists no SHA-256 for its files"
+        return None  # A pinned commit or digest does not move.
+    names = {name: str(PurePosixPath(source.directory) / name) for name in cached.sha256}
     try:
         info = HfApi().model_info(
             source.repo_id, revision=source.revision, files_metadata=True, timeout=HUB_CHECK_SECONDS,
         )
-    except OfflineModeIsEnabled:
-        reason = "HF_HUB_OFFLINE is set"
-    except (httpx.HTTPError, HubHTTPError) as error:
-        reason = str(error) or type(error).__name__
-    else:
         siblings = {file.rfilename: file for file in info.siblings}
-        names = {name: str(PurePosixPath(source.directory) / name) for name in cached.sha256}
         hub = {
             name: getattr(getattr(siblings.get(path), "lfs", None), "sha256", None) for name, path in names.items()
         }
-        if all(isinstance(digest, str) for digest in hub.values()):
-            changed = [names[name] for name, digest in hub.items() if digest != cached.sha256[name]]
-            if changed:
-                size = _download_size(changed, {name: siblings[name].size for name in changed})
-                print(f"The Hub has a newer {source.directory} export ({size} to download).", flush=True)
-            return not changed
-    print(
-        f"Could not check for a newer {source.directory} export: {reason}. Using the downloaded one.",
-        file=sys.stderr, flush=True,
-    )
-    return True
+        if not all(isinstance(digest, str) for digest in hub.values()):
+            raise ValueError("the Hub does not list a SHA-256 for each of its files")
+    except Exception as error:  # Whatever a proxy, a login page or the Hub does, the download is complete.
+        reason = "HF_HUB_OFFLINE is set" if isinstance(error, OfflineModeIsEnabled) else str(error).rstrip(".")
+        print(
+            f"Could not check for a newer {source.directory} export: {reason or type(error).__name__}. "
+            "Using the downloaded one.",
+            file=sys.stderr, flush=True,
+        )
+        return None
+    changed = [names[name] for name, digest in hub.items() if digest != cached.sha256[name]]
+    if not changed:
+        return None
+    size = _download_size(changed, {name: siblings[name].size for name in changed})
+    print(f"The Hub has a newer {source.directory} export ({size} to download).", flush=True)
+    return info
 
 
 def pull(version: str, variant: str | None = None, force: bool = False) -> Path:
     source = _model_source(version, variant)
+    newer = None
     if not force and source.files is not None:
         local = _local_export(source)
-        complete = local is not None and all(p.is_file() for p in local[1])
+        complete = _is_complete(local)
         if complete:
             snapshot = _snapshot_root(local[0], source)
             cached_source = _cached_source(source, snapshot)
-            if (
-                cached_source is not None and _is_current(cached_source, source)
-                and _cached_files_match(cached_source, local[1], snapshot)
-            ):
+            if cached_source is not None:
+                newer = _newer_release(cached_source, source)
+            if cached_source is not None and newer is None and _cached_files_match(cached_source, local[1], snapshot):
                 model = local[0]
                 _save_default(model, cached_source)
                 print(f"Using downloaded model: {model.name}", flush=True)
@@ -745,12 +769,20 @@ def pull(version: str, variant: str | None = None, force: bool = False) -> Path:
         # and record its local branch ref so a subsequent pull can find the snapshot offline.
         snapshot = None
         if _follows_release_branch(source):
+            info = newer or HfApi().model_info(repo_id, revision=source.revision, files_metadata=True)
             print(f"Downloading {source.directory} from {source.revision}", flush=True)
             snapshot = Path(snapshot_download(
                 repo_id, revision=source.revision, force_download=force,
                 allow_patterns=[str(PurePosixPath(source.directory) / name) for name in source.files],
             ))
-        info = HfApi().model_info(repo_id, revision=snapshot.name if snapshot else source.revision, files_metadata=True)
+            # When it cannot reach the Hub again, snapshot_download returns the older snapshot it has.
+            if snapshot.name != info.sha:
+                raise ValueError(
+                    f"Could not download {source.directory} at {info.sha}: the Hub did not return that commit again. "
+                    "An earlier download and selection are unchanged. Run pull again."
+                )
+        else:
+            info = HfApi().model_info(repo_id, revision=source.revision, files_metadata=True)
         files = {file.rfilename: file.size for file in info.siblings}
         filename = _select_model(files, source.directory, source.vision)
         _check_servable(filename, f"{version!r} export {filename!r}")
@@ -773,8 +805,6 @@ def pull(version: str, variant: str | None = None, force: bool = False) -> Path:
                 raise ValueError(f"{repo_id} {name} at {info.sha} does not match the model catalog's SHA-256.")
         if snapshot is not None:
             # Pin bytes to this pull's resolved snapshot, not to a digest baked into the wheel.
-            if info.sha != snapshot.name:
-                raise ValueError("The Hub returned metadata for a different snapshot.")
             for name in required:
                 digest = hub_digests.get(name)
                 if not isinstance(digest, str) or not SHA256_DIGEST.fullmatch(digest):

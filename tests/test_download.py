@@ -36,6 +36,7 @@ def hub(tmp_path, monkeypatch):
     snapshot = tmp_path / "cache" / "snapshots" / ("a" * 40)
     monkeypatch.setattr(download, "snapshot_download", Mock(side_effect=LocalEntryNotFoundError("not cached")))
     # Nothing is cached file by file either, so no test reads the real Hub cache.
+    monkeypatch.setattr(download.hub_constants, "HF_HUB_CACHE", str(tmp_path / "hub"))
     monkeypatch.setattr(download, "try_to_load_from_cache", lambda *args, **kwargs: None)
 
     payloads = {}
@@ -102,13 +103,16 @@ def publish_snapshot(hub, tmp_path):
     return publish
 
 
-def assert_snapshot_pull(hub, source, names, *, force=False):
-    online = [c for c in download.snapshot_download.call_args_list if not c.kwargs.get("local_files_only")]
-    assert online == [call(source.repo_id, revision="main", allow_patterns=names, force_download=force)]
-    # Only the check for a newer export sets a timeout.
+def assert_snapshot_pull(hub, source, names, *, force=False, update=False):
+    assert online_pulls() == [call(source.repo_id, revision="main", allow_patterns=names, force_download=force)]
+    # An update downloads the commit that the check found; only the check sets a timeout.
     lookups = [c for c in hub.api.model_info.call_args_list if "timeout" not in c.kwargs]
-    assert lookups == [call(source.repo_id, revision=hub.snapshot.name, files_metadata=True)]
+    assert lookups == ([] if update else [call(source.repo_id, revision="main", files_metadata=True)])
     hub.fetch.assert_not_called()
+
+
+def online_pulls():
+    return [c for c in download.snapshot_download.call_args_list if not c.kwargs.get("local_files_only")]
 
 
 @pytest.fixture
@@ -808,6 +812,7 @@ def cached_export(tmp_path, monkeypatch):
     snapshot = repo / "snapshots" / ("a" * 40)
     state = tmp_path / "default-model"
     monkeypatch.setattr(download, "default_model_file", lambda: state)
+    monkeypatch.setattr(download.hub_constants, "HF_HUB_CACHE", str(tmp_path / "cache"))
 
     def add(name, blob_name, revision=snapshot.name, symlink=True):
         path = repo / "snapshots" / revision / name
@@ -1579,10 +1584,6 @@ def test_1_5_vision_variant_pulls_sidecars_and_serves_offline(
     assert_snapshot_pull(hub, source, names)
 
 
-def online_pulls():
-    return [c for c in download.snapshot_download.call_args_list if not c.kwargs.get("local_files_only")]
-
-
 def test_pull_updates_a_download_only_when_the_hub_files_differ(hub, publish_snapshot, capsys):
     source = download._model_source("1.5")
     name = "metal-int4-text/model.pte"
@@ -1605,7 +1606,7 @@ def test_pull_updates_a_download_only_when_the_hub_files_differ(hub, publish_sna
     hub.api.model_info.reset_mock()
     assert main(["pull", "1.5"]) == 0
     assert "newer metal-int4-text export (5 bytes to download)" in capsys.readouterr().out
-    assert_snapshot_pull(hub, source, [name])
+    assert_snapshot_pull(hub, source, [name], update=True)
     selected = download.default_model()
     assert selected.path == hub.snapshot / name != old
     assert selected.path.read_bytes() == b"three"
@@ -1618,11 +1619,35 @@ def test_pull_updates_a_download_only_when_the_hub_files_differ(hub, publish_sna
     assert_snapshot_pull(hub, source, [name], force=True)
 
 
+@pytest.mark.parametrize("variant,backend,changed", [
+    ("metal-int4-text-vision", None, "model.pte"), ("metal-int4-text-vision", None, "pos_embed.bin"),
+    ("native-int4", "rocm", "vision/vision.ptn"),
+])
+def test_pull_updates_when_any_one_file_differs(hub, publish_snapshot, monkeypatch, capsys, variant, backend, changed):
+    if backend:
+        monkeypatch.setattr(download.platform, "system", lambda: "Linux")
+        monkeypatch.setattr(download.platform, "machine", lambda: "x86_64")
+        monkeypatch.setattr(download, "installed_backend", lambda: backend)
+    names = [f"{variant}/{name}" for name in download._model_source("1.5", variant).files]
+    payloads = {name: name.encode() for name in names}
+    publish_snapshot(*names, payloads=payloads)
+    old = download.pull("1.5", variant)
+    publish_snapshot(*names, commit="b" * 40, payloads={**payloads, f"{variant}/{changed}": b"new"})
+    capsys.readouterr()
+    new = download.pull("1.5", variant)
+    assert new != old
+    assert (new.parent / changed).read_bytes() == b"new"
+    assert f"newer {variant} export (3 bytes to download)" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("failure,reason", [
     (httpx.ConnectError("no route"), "no route"),
     (httpx.ReadTimeout(""), "ReadTimeout"),
+    (download.HubHTTPError("503 Server Error"), "503 Server Error"),
     (OfflineModeIsEnabled("offline"), "HF_HUB_OFFLINE is set"),
-    (None, "no SHA-256"),
+    (ImportError("socksio is not installed"), "socksio is not installed"),
+    (KeyError("id"), "id"),  # Not the Hub's JSON.
+    (None, "does not list a SHA-256"),
 ])
 def test_pull_keeps_a_complete_download_when_the_hub_cannot_be_compared(
     hub, publish_snapshot, capsys, failure, reason,
@@ -1641,22 +1666,83 @@ def test_pull_keeps_a_complete_download_when_the_hub_cannot_be_compared(
     assert download.default_model().path == old and online_pulls() == []
 
 
-def test_a_failed_update_keeps_the_previous_selection(hub, publish_snapshot, capsys):
+@pytest.mark.parametrize("fallback", [False, True], ids=["raises", "returns-the-old-snapshot"])
+def test_a_failed_update_keeps_the_previous_selection(hub, publish_snapshot, capsys, fallback):
     name = "metal-int4-text/model.pte"
     publish_snapshot(name)
     old = download.pull("1.5")
     publish_snapshot(name, commit="b" * 40)
-    local = download.snapshot_download.side_effect
+    snapshot = download.snapshot_download.side_effect
 
     def interrupted(*args, **kwargs):
         if kwargs.get("local_files_only"):
-            return local(*args, **kwargs)
+            return snapshot(*args, **kwargs)
+        if fallback:  # What snapshot_download does when it cannot resolve main again.
+            return snapshot(*args, **{**kwargs, "local_files_only": True})
         raise httpx.ReadError("connection lost")
 
     download.snapshot_download.side_effect = interrupted
+    capsys.readouterr()
     assert main(["pull", "1.5"]) == 1
-    assert "connection lost" in capsys.readouterr().err
+    output = capsys.readouterr()
+    assert ("Could not download metal-int4-text at " + "b" * 40 if fallback else "connection lost") in output.err
+    assert "Selected artifact" not in output.out
     assert download.default_model().path == old and old.is_file()
+
+    download.snapshot_download.side_effect = snapshot
+    assert download.pull("1.5") == hub.snapshot / name != old
+
+
+def test_moving_main_keeps_verified_exports_selectable_offline(hub, publish_snapshot, capsys):
+    text = "metal-int4-text/model.pte"
+    vision = [f"metal-int4-text-vision/{name}" for name in ("model.pte", "pos_embed.bin")]
+    pull_vision = ["pull", "1.5", "--variant", "metal-int4-text-vision"]
+    publish_snapshot(text, *vision)
+    old_text = download.pull("1.5")
+    old_vision = download.pull("1.5", "metal-int4-text-vision")
+
+    # Updating text moves the cached main to a snapshot without the vision files.
+    publish_snapshot(text, *vision, commit="b" * 40)
+    new_text = download.pull("1.5")
+    assert new_text != old_text
+    hub.api.model_info.side_effect = httpx.ConnectError("offline")
+    assert main(pull_vision) == 0
+    assert download.default_model().path == old_vision
+    capsys.readouterr()
+    assert main(["pull", "1.5", "--list"]) == 0
+    listing = capsys.readouterr().out
+    assert "metal-int4-text-vision [downloaded] [selected]" in listing
+    # The current export wins over the older verified copy of the same variant.
+    assert download.pull("1.5") == new_text
+
+    # An older copy that is no longer complete is not offered.
+    old_vision.unlink()
+    assert main(pull_vision) == 1
+
+    # Online, the other variant is updated too.
+    hub.api.model_info.side_effect = None
+    assert download.pull("1.5", "metal-int4-text-vision") == hub.snapshot / vision[0]
+
+
+def test_an_interrupted_update_keeps_the_older_export_selectable_offline(hub, publish_snapshot):
+    names = [f"metal-int4-text-vision/{name}" for name in ("model.pte", "pos_embed.bin")]
+    publish_snapshot(*names)
+    old = download.pull("1.5", "metal-int4-text-vision")
+    publish_snapshot(*names, commit="b" * 40)
+    snapshot = download.snapshot_download.side_effect
+
+    def interrupted(*args, **kwargs):
+        path = snapshot(*args, **kwargs)
+        if not kwargs.get("local_files_only"):
+            (hub.snapshot / names[1]).unlink()  # main has moved, but only some files arrived.
+            raise httpx.ReadError("connection lost")
+        return path
+
+    download.snapshot_download.side_effect = interrupted
+    assert main(["pull", "1.5", "--variant", "metal-int4-text-vision"]) == 1
+    hub.state.unlink()
+    hub.api.model_info.side_effect = httpx.ConnectError("offline")
+    assert download.pull("1.5", "metal-int4-text-vision") == old
 
 
 def test_verified_main_snapshot_with_plain_files_is_reusable_offline(hub, publish_snapshot):
