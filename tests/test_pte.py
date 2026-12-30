@@ -6,8 +6,9 @@ import struct
 
 import pytest
 from muse_inference import runtime
-from muse_inference._pte import has_vision_encoder
+from muse_inference._pte import has_vision_encoder, max_context
 from muse_inference.config import load_settings
+from muse_inference.glimmer import context_limit
 
 
 def test_explicit_pte_and_snapshot_sibling_determine_vision(tmp_path, monkeypatch, text_pte, vision_pte):
@@ -101,3 +102,35 @@ def test_truncated_directory_after_vision_method_is_text_only(tmp_path, vision_p
     model.with_name("pos_embed.bin").touch()
     model.write_bytes(data)
     assert not runtime.supports_images(model)
+
+
+def test_context_limit_reads_the_declared_constant(tmp_path, context_pte, text_pte):
+    model = tmp_path / "model.pte"
+    for data, expected in [
+        (context_pte(876544), 876544),
+        (context_pte(2**33), 2**33),
+        (extended_program(context_pte(1048576), 0), 1048576),
+        (text_pte, None),  # Declares no limit.
+        (context_pte(0), None), (context_pte(-1), None),
+        (b"downloaded", None), (b"", None),
+    ]:
+        model.write_bytes(data)
+        assert context_limit(model) == expected
+    model.unlink()
+    assert context_limit(model) is None
+
+
+@pytest.mark.parametrize("pos,replacement", [
+    (87, b"\x03"),              # The value is a Bool, not an Int.
+    (52, b"\x02\x00\x00\x00"),  # Two outputs.
+    (56, b"\x02\x00\x00\x00"),  # Output index past the values.
+    (68, b"\xff" * 4),          # Value offset outside the program.
+])
+def test_malformed_context_constant_is_no_limit(tmp_path, context_pte, pos, replacement):
+    data = bytearray(context_pte(876544))
+    data[pos:pos + len(replacement)] = replacement
+    with pytest.raises(ValueError):
+        max_context(io.BytesIO(data))
+    model = tmp_path / "model.pte"
+    model.write_bytes(data)
+    assert context_limit(model) is None

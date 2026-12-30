@@ -168,13 +168,22 @@ def test_symbol_versions_are_checked_for_the_wheels_own_files(monkeypatch, requi
         assert check() == {}
 
 
-@pytest.mark.skipif(platform.system() != "Linux", reason="ELF test")
-@pytest.mark.parametrize("isa", [2, 4])
-def test_native_payload_enforces_x86_64_v2_baseline(tmp_path, isa):
+def x86_64_elf(tmp_path, monkeypatch, name, isa, *flags):
+    """An x86-64 ELF file whose GNU property note needs these ISA levels (2: v2, 4: v3). Only an
+    x86-64 host can link one, so elsewhere the tools report what they would print for it."""
+    binary = tmp_path / name
+    if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
+        readelf = {
+            "-h": "  Class: ELF64\n  Machine: Advanced Micro Devices X86-64\n",
+            "--notes": f"      Properties: <processor-specific type 0xc0008002 data: {isa:02x} 00 00 00 >\n",
+        }
+        monkeypatch.setattr(subprocess, "check_output", lambda argv, **kwargs: readelf.get(argv[1], ""))
+        monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(["ldd"], 0, stdout="", stderr=""))
+        return binary
     for tool in ("gcc", "readelf", "ldd"):
         if not shutil.which(tool):
             pytest.skip(f"{tool} required for native packaging test")
-    source = tmp_path / "worker.c"
+    source = tmp_path / "main.c"
     source.write_text("int main(void) { return 0; }\n")
     note = tmp_path / "isa.S"
     note.write_text(
@@ -183,38 +192,56 @@ def test_native_payload_enforces_x86_64_v2_baseline(tmp_path, isa):
         f'.long 0xc0008002,4,{isa},0\n'
         '.section .note.GNU-stack,"",@progbits\n'
     )
-    binary = tmp_path / "worker"
-    subprocess.run(["gcc", str(source), str(note), "-o", str(binary)], check=True)
+    subprocess.run(["gcc", *flags, str(source), str(note), "-o", str(binary)], check=True)
+    return binary
+
+
+@pytest.mark.parametrize("isa", [2, 4])
+def test_native_payload_enforces_x86_64_v2_baseline(tmp_path, monkeypatch, isa):
+    binary = x86_64_elf(tmp_path, monkeypatch, "worker", isa)
     check = runpy.run_path(str(ROOT / "packaging/linux.py"))["check_elf"]
     if isa == 2:
-        check(binary)
+        check(binary, machine="x86_64")
     else:
         with pytest.raises(ValueError, match="exceeds the x86-64-v2 CPU baseline"):
-            check(binary)
+            check(binary, machine="x86_64")
 
 
-@pytest.mark.skipif(platform.system() != "Linux", reason="ELF test")
 @pytest.mark.parametrize(("name", "accepted"), [("libggml-cpu-haswell.so", True), ("libggml-cpu-x64.so", False)])
-def test_the_baseline_cpu_variant_keeps_to_x86_64_v2(tmp_path, name, accepted):
+def test_the_baseline_cpu_variant_keeps_to_x86_64_v2(tmp_path, monkeypatch, name, accepted):
     # ggml falls back to the x64 variant on any x86-64 CPU; only the optimized ones may need more.
+    module = x86_64_elf(tmp_path, monkeypatch, name, 4, "-shared", "-fPIC")
+    check = runpy.run_path(str(ROOT / "packaging/linux.py"))["check_elf"]
+    if accepted:
+        check(module, machine="x86_64")
+    else:
+        with pytest.raises(ValueError, match="exceeds the x86-64-v2 CPU baseline"):
+            check(module, machine="x86_64")
+
+
+def test_wheel_tags_name_their_architecture():
+    check = runpy.run_path(str(ROOT / "packaging/check_wheel.py"))
+    for machine in ("x86_64", "aarch64"):
+        for tag in (f"py3-none-linux_{machine}", f"py3-none-manylinux_2_28_{machine}",
+                    f"py3-none-manylinux_2_34_{machine}"):
+            assert tag in check["LINUX_TAGS"] and check["tag_machine"](tag) == machine
+
+
+@pytest.mark.skipif(
+    platform.system() != "Linux" or platform.machine() not in ("x86_64", "aarch64"), reason="ELF test"
+)
+def test_native_payload_must_target_the_build_host(tmp_path):
     for tool in ("gcc", "readelf", "ldd"):
         if not shutil.which(tool):
             pytest.skip(f"{tool} required for native packaging test")
-    (tmp_path / "module.c").write_text("int answer(void) { return 42; }\n")
-    (tmp_path / "isa.S").write_text(
-        '.section .note.gnu.property,"a"\n.p2align 3\n'
-        '.long 4,16,5\n.asciz "GNU"\n.p2align 3\n'
-        '.long 0xc0008002,4,4,0\n'
-        '.section .note.GNU-stack,"",@progbits\n'
-    )
-    module = tmp_path / name
-    subprocess.run(["gcc", "-shared", "-fPIC", str(tmp_path / "module.c"), str(tmp_path / "isa.S"), "-o", str(module)], check=True)
+    (tmp_path / "worker.c").write_text("int main(void) { return 0; }\n")
+    binary = tmp_path / "worker"
+    subprocess.run(["gcc", str(tmp_path / "worker.c"), "-o", str(binary)], check=True)
     check = runpy.run_path(str(ROOT / "packaging/linux.py"))["check_elf"]
-    if accepted:
-        check(module)
-    else:
-        with pytest.raises(ValueError, match="exceeds the x86-64-v2 CPU baseline"):
-            check(module)
+    check(binary)
+    other = "aarch64" if platform.machine() == "x86_64" else "x86_64"
+    with pytest.raises(ValueError, match=f"Expected an {other} ELF binary"):
+        check(binary, machine=other)
 
 
 @pytest.mark.skipif(platform.system() != "Linux", reason="ELF test")
@@ -324,7 +351,7 @@ def fixture_wheel(
     provenance,
     *,
     local=None,
-    tag="py3-none-manylinux_2_34_x86_64",
+    tag=f"py3-none-manylinux_2_34_{platform.machine()}",
     libraries=None,
     worker=(),
     notices=None,
@@ -534,6 +561,30 @@ def _fake_cuobjdump_output(containers):
     return "\n".join(lines) + "\n"
 
 
+@pytest.mark.parametrize(("machine", "archs"), [
+    ("x86_64", ["sm_80", "sm_86", "sm_89", "sm_90", "sm_100", "sm_120"]),
+    ("aarch64", ["sm_90", "sm_100", "sm_103", "sm_110", "sm_121"]),
+])
+def test_the_wheel_check_requires_every_portable_architecture(tmp_path, machine, archs):
+    # Independent of the build host, so each platform's list is checked everywhere.
+    spec = runpy.run_path(str(ROOT / "packaging/build_manylinux.py"))["CUDA_ARCHITECTURES"][machine]
+    check = runpy.run_path(str(ROOT / "packaging/check_wheel.py"))["check_cuda_architectures"]
+    linux = runpy.run_path(str(ROOT / "packaging/linux.py"))
+    (tmp_path / "libaoti_cuda_shims.so").touch()
+
+    def check_device_code(cubins, ptx):
+        tools = {**linux, "cuda_device_code": lambda binary: (dict.fromkeys(cubins, 1), dict.fromkeys(ptx, 1))}
+        check(tmp_path, {"backend": "cuda", "cuda_architectures": spec}, f"py3-none-manylinux_2_34_{machine}", tools)
+
+    newest = archs[-1]
+    check_device_code(archs, [newest])
+    for missing in archs:
+        with pytest.raises(ValueError, match=f"missing cubins: {missing}$"):
+            check_device_code([arch for arch in archs if arch != missing], [newest])
+    with pytest.raises(ValueError, match=f"missing PTX: {newest.replace('sm', 'compute')}$"):
+        check_device_code(archs, [])
+
+
 @pytest.mark.skipif(platform.system() != "Linux", reason="ELF test")
 def test_cuda_wheel_check_verifies_provenance_and_cuobjdump_architectures(tmp_path, monkeypatch):
     for tool in ("gcc", "readelf", "ldd"):
@@ -549,12 +600,15 @@ def test_cuda_wheel_check_verifies_provenance_and_cuobjdump_architectures(tmp_pa
     monkeypatch.delenv("CUDA_PATH", raising=False)
 
     check = runpy.run_path(str(ROOT / "packaging/check_wheel.py"))["check_wheel"]
-    full_spec = "8.0 8.6 8.9 9.0 10.0 12.0+PTX"
-    all_cubins = ("sm_80", "sm_86", "sm_89", "sm_90", "sm_100", "sm_120")
+    # The build host's own portable list: the fixture wheel holds ELF files for this host.
+    full_spec = runpy.run_path(str(ROOT / "packaging/build_manylinux.py"))["CUDA_ARCHITECTURES"][platform.machine()]
+    all_cubins = tuple("sm_" + arch.removesuffix("+PTX").replace(".", "") for arch in full_spec.split())
+    oldest, newest = all_cubins[0], all_cubins[-1]
+    newest_ptx = newest.replace("sm_", "compute_")
     shims = {"libaoti_cuda_shims.so": ["-Wl,-rpath,$ORIGIN"]}
 
     # Complete portable manylinux wheel passes.
-    output_file.write_text(_fake_cuobjdump_output([(all_cubins, ("sm_120",)), (all_cubins, ("sm_120",))]))
+    output_file.write_text(_fake_cuobjdump_output([(all_cubins, (newest,)), (all_cubins, (newest,))]))
     (tmp_path / "good").mkdir()
     check(fixture_wheel(
         tmp_path / "good",
@@ -582,27 +636,27 @@ def test_cuda_wheel_check_verifies_provenance_and_cuobjdump_architectures(tmp_pa
             libraries=shims,
         ))
 
-    # Provenance claims full arch list, but libaoti_cuda_shims.so has only sm_80 cubins and no PTX.
-    output_file.write_text(_fake_cuobjdump_output([(("sm_80",), ()), (("sm_80",), ())]))
-    (tmp_path / "sm80-only").mkdir()
+    # Provenance claims full arch list, but libaoti_cuda_shims.so has only the oldest cubins and no PTX.
+    output_file.write_text(_fake_cuobjdump_output([((oldest,), ()), ((oldest,), ())]))
+    (tmp_path / "oldest-only").mkdir()
     with pytest.raises(
         ValueError,
-        match="missing cubins: sm_86, sm_89, sm_90, sm_100, sm_120; missing PTX: compute_120",
+        match=f"missing cubins: {', '.join(all_cubins[1:])}; missing PTX: {newest_ptx}",
     ):
         check(fixture_wheel(
-            tmp_path / "sm80-only",
+            tmp_path / "oldest-only",
             {"backend": "cuda", "cuda_version": "13.2", "cuda_architectures": full_spec},
             libraries=shims,
         ))
 
-    # Partial translation-unit mismatch (2nd TU missing sm_120 cubin and PTX) is caught.
+    # Partial translation-unit mismatch (2nd TU missing the newest cubin and PTX) is caught.
     output_file.write_text(
-        _fake_cuobjdump_output([(all_cubins, ("sm_120",)), (("sm_80", "sm_86", "sm_89", "sm_90", "sm_100"), ())])
+        _fake_cuobjdump_output([(all_cubins, (newest,)), (all_cubins[:-1], ())])
     )
     (tmp_path / "partial-tu").mkdir()
     with pytest.raises(
         ValueError,
-        match=r"libaoti_cuda_shims\.so does not match .*missing cubins: sm_120; missing PTX: compute_120",
+        match=rf"libaoti_cuda_shims\.so does not match .*missing cubins: {newest}; missing PTX: {newest_ptx}",
     ):
         check(fixture_wheel(
             tmp_path / "partial-tu",
@@ -620,12 +674,12 @@ def test_cuda_wheel_check_verifies_provenance_and_cuobjdump_architectures(tmp_pa
             libraries=shims,
         ))
 
-    # Local raw linux_x86_64 wheels built with native architectures stay allowed for source installs.
+    # Local raw linux_<machine> wheels built with native architectures stay allowed for source installs.
     output_file.write_text(_fake_cuobjdump_output([(("sm_80",), ())]))
     (tmp_path / "local-native").mkdir()
     check(fixture_wheel(
         tmp_path / "local-native",
         {"backend": "cuda", "cuda_version": "13.2", "cuda_architectures": "native"},
-        tag="py3-none-linux_x86_64",
+        tag=f"py3-none-linux_{platform.machine()}",
         libraries=shims,
     ))

@@ -41,7 +41,9 @@ muse-inference pull glimmer
 muse-inference serve
 ```
 
-The selected export uses a Q4_1 KV cache and a 131,072-token context by default. DFlash runs on the GPU and stays off by default on the CPU. Use `serve --native-kv-storage fp16` for an unquantized cache. The export's 1,048,576-token context is experimental and requires substantially more memory. Glimmer 1.0 remains available with `muse-inference pull 1.0`.
+The selected Glimmer 1.5 `native-int4` export defaults to a 1,048,576-token context and a Q4_1 KV cache. The cache grows on demand: a short request does not allocate the full window, and filling it can require substantially more memory. Use `muse-inference serve --context 131072` to set a smaller limit, or set `context = 131072` in a TOML file passed with `--config`. After upgrading, run `muse-inference pull glimmer` again to refresh a previously saved selection.
+
+DFlash runs on the GPU and stays off by default on the CPU. Use `serve --native-kv-storage fp16` for an unquantized cache. `muse-inference pull 1.0` still selects Glimmer 1.0 with a 131,072-token default.
 
 `muse-inference serve` looks for the ROCm runtime in this order and puts the first complete match first on the worker's library path, printing `ROCm runtime: …`, unless it already leads the path (elsewhere on the path, it moves to the front):
 

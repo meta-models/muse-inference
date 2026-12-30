@@ -17,7 +17,7 @@ CLIENTS = ("muse", "pi", "omp", "hermes", "opencode", "open-webui")
 UNADVERTISED_SETTINGS = frozenset({
     "tokenizer", "kv_storage", "helion_kernels", "helion_attention", "device_optimized_linears", "native_device",
     "native_dflash_on_cpu", "dflash_draft", "native_dflash_stats", "native_dflash_max_verify_rows",
-    "native_cpu_threads", "native_kv_storage", "native_vision_ptn", "default_max_tokens",
+    "native_cpu_threads", "native_kv_storage", "native_vision_ptn", "default_max_tokens", "preserve_tool_names",
 })
 
 
@@ -58,9 +58,11 @@ Run muse-inference pull --help or muse-inference serve --help for options.""",
     command = commands.add_parser(
         "pull", help="Download or select a model", allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Select the model for the next serve. Complete downloads are reused offline.\n"
-        "Glimmer 1.5 uses NVFP4 on SM120 and INT4 on SM80 through SM119. On SM121 or newer,\n"
-        "pass --variant cuda-int4-text. ROCm uses native INT4 with vision and DFlash2.\n"
+        description="Select the model for the next serve. A downloaded model is reused while it matches the\n"
+        "Hub's SHA-256, and updated when the Hub has a newer export. Offline, it is used as it is.\n"
+        "Glimmer 1.5 uses NVFP4 on SM120 and INT4 on SM80 through SM119. On SM121 or newer x86-64\n"
+        "GPUs, pass --variant cuda-int4-text. DGX Spark (Linux aarch64, SM121) uses NVFP4.\n"
+        "ROCm uses native INT4 with vision and DFlash2.\n"
         "A running server keeps its current model until restarted.",
         epilog="""Examples:
   muse-inference pull --list
@@ -80,7 +82,7 @@ Run muse-inference pull --help or muse-inference serve --help for options.""",
     )
     actions = command.add_mutually_exclusive_group()
     actions.add_argument(
-        "--force", action="store_true", help="Re-download the model even if it is cached"
+        "--force", action="store_true", help="Download the model again even if the downloaded one is current"
     )
     actions.add_argument(
         "--list", action="store_true",
@@ -152,6 +154,18 @@ by the client on each request.""",
         "--prefix-checkpoint-prompt-end",
         choices=["initial", "every"],
         help=f"Cache the first prompt per session or every turn (default: {default_value('prefix_checkpoint_prompt_end')}; requires prefix caching)",
+    )
+    command.add_argument(
+        "--evict-idle-sessions", action="store_true",
+        help="Evict an idle session when session slots are exhausted instead of rejecting "
+        "the request; the evicted session loses its cached history, so its client must "
+        "resend it (default: off; for agent clients that start new conversations "
+        "without releasing old sessions)",
+    )
+    command.add_argument(
+        "--queue-requests", action="store_true",
+        help="Queue chat requests that exceed --concurrency instead of rejecting them "
+        "(default: off)",
     )
     command.add_argument(
         "--dflash", action=argparse.BooleanOptionalAction, default=None,
@@ -283,6 +297,7 @@ def main(argv: list[str] | None = None) -> int:
             print("Run muse-inference serve to start serving.")
             return 0
 
+        from .glimmer import context_limit
         from .runtime import check_platform, resolve_model, serve
 
         values = config_overrides(args.config) if args.config else {}
@@ -341,6 +356,20 @@ def main(argv: list[str] | None = None) -> int:
         elif settings.dflash_draft and not args.dflash_draft:
             # The [backends.native] table is for .ptn models; a .pte carries its own DFlash program.
             settings = settings.model_copy(update={"dflash_draft": None})
+        if model.suffix == ".pte" and "context" not in values:
+            # The catalog's default is for the newest export; an older one can support less.
+            # An explicit context is never lowered: the worker rejects one the export cannot hold.
+            limit = context_limit(model)
+            if limit is not None and limit < settings.context:
+                update = (
+                    " To check for a newer export, repeat the pull command you used, including any --variant."
+                ) if pulled else ""
+                print(
+                    f"This export supports a context of at most {limit} tokens; using that instead of the "
+                    f"default {settings.context}.{update}",
+                    file=sys.stderr, flush=True,
+                )
+                settings = settings.model_copy(update={"context": limit})
         print(f"Model: {model.absolute()}", file=sys.stderr, flush=True)
         print(
             f"Config: {settings.model_dump_json(exclude={'model'}, indent=2)}",
@@ -357,7 +386,12 @@ def main(argv: list[str] | None = None) -> int:
             from .launch import launch_agent
 
             return launch_agent(model, settings, target)
-        serve(model, settings)
+        serve(
+            model,
+            settings,
+            evict_idle_sessions=args.evict_idle_sessions,
+            queue_requests=args.queue_requests,
+        )
         return 0
     except KeyboardInterrupt:
         return 130

@@ -6,6 +6,7 @@
 import importlib.util
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -229,6 +230,23 @@ def test_no_publication_from_branch(release, monkeypatch):
         module.github_release(candidate)
 
 
+def test_the_aarch64_cuda_wheel_builds_on_its_own_runner():
+    import yaml
+
+    workflow = yaml.load((ROOT / ".github/workflows/wheel-linux-aarch64-cuda.yml").read_text(), Loader=yaml.BaseLoader)
+    job = workflow["jobs"]["linux"]
+    assert job["uses"] == "./.github/workflows/linux_wheel.yml"
+    assert job["with"]["platform"] == "linux-aarch64-cuda-13_2"
+    assert job["with"]["wheel-platform"] == "manylinux_2_34_aarch64"
+    assert job["with"]["coordinated"] == "false"
+    spec = job["with"]["cuda-architectures"]
+    parse = runpy.run_path(str(ROOT / "packaging/linux.py"))["parse_cuda_architectures"]
+    cubins, ptx = parse(spec)
+    assert "sm_121" in cubins and ptx
+    build = runpy.run_path(str(ROOT / "packaging/build_manylinux.py"))
+    assert build["CUDA_ARCHITECTURES"]["aarch64"] == spec
+
+
 def test_release_jobs_use_stable_hardware_labels():
     import yaml
 
@@ -251,9 +269,16 @@ def test_release_jobs_use_stable_hardware_labels():
         assert workflow["on"]["workflow_call"]["inputs"]["hardware-label"]["required"] == "false"
         selector = workflow["jobs"]["build"]["runs-on"]
         assert workflow["jobs"]["test"]["runs-on"] == selector
-        default = json.dumps(required, separators=(",", ":"))
-        assert f"|| '{default}'" in selector
-        assert f"format('{default[:-1]},{{0}}]', toJSON(inputs.hardware-label))" in selector
+        if key == "cuda":
+            # The CUDA workflow builds every Linux CUDA platform; the platform input names its runner.
+            assert workflow["on"]["workflow_call"]["inputs"]["platform"]["default"] == platform
+            assert "format('[\"self-hosted\",{0}]', toJSON(inputs.platform))" in selector
+            assert ("format('[\"self-hosted\",{0},{1}]', toJSON(inputs.platform), toJSON(inputs.hardware-label))"
+                    in selector)
+        else:
+            default = json.dumps(required, separators=(",", ":"))
+            assert f"|| '{default}'" in selector
+            assert f"format('{default[:-1]},{{0}}]', toJSON(inputs.hardware-label))" in selector
         if job in standalone:
             assert standalone[job]["jobs"][job]["with"]["hardware-label"] == "${{ " + source + " }}"
         else:

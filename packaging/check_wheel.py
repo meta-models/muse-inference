@@ -20,10 +20,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 LINUX_TAGS = {
-    "py3-none-linux_x86_64",
-    "py3-none-manylinux_2_28_x86_64",
-    "py3-none-manylinux_2_34_x86_64",
+    f"py3-none-{platform}_{machine}"
+    for machine in ("x86_64", "aarch64")
+    for platform in ("linux", "manylinux_2_28", "manylinux_2_34")
 }
+
+
+def tag_machine(tag: str) -> str:
+    """The CPU architecture a Linux wheel tag targets."""
+    return "aarch64" if tag.endswith("_aarch64") else "x86_64"
 
 
 def parse_name(name: str, version: str) -> tuple[str | None, str]:
@@ -258,7 +263,7 @@ def check_wheel(wheel: Path) -> None:
             check_unbundled(native, system)
             for binary in (native / "muse_glimmer_batching_worker", *native.glob("*.so*")):
                 allowed = file_runtime(binary, provenance, system, linux_build)
-                linux_build["check_elf"](binary, bundled=True, system=allowed)
+                linux_build["check_elf"](binary, bundled=True, system=allowed, machine=tag_machine(tag))
             check_modules(native, provenance)
             notices = (native / "THIRD_PARTY_NOTICES").read_text()
             check_notices(notices, provenance)

@@ -6,6 +6,8 @@
 import hashlib
 import importlib
 import os
+import runpy
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -15,6 +17,7 @@ from huggingface_hub.errors import (
     GatedRepoError,
     HfHubHTTPError,
     LocalEntryNotFoundError,
+    OfflineModeIsEnabled,
     RepositoryNotFoundError,
     RevisionNotFoundError,
 )
@@ -33,6 +36,7 @@ def hub(tmp_path, monkeypatch):
     snapshot = tmp_path / "cache" / "snapshots" / ("a" * 40)
     monkeypatch.setattr(download, "snapshot_download", Mock(side_effect=LocalEntryNotFoundError("not cached")))
     # Nothing is cached file by file either, so no test reads the real Hub cache.
+    monkeypatch.setattr(download.hub_constants, "HF_HUB_CACHE", str(tmp_path / "hub"))
     monkeypatch.setattr(download, "try_to_load_from_cache", lambda *args, **kwargs: None)
 
     payloads = {}
@@ -99,11 +103,16 @@ def publish_snapshot(hub, tmp_path):
     return publish
 
 
-def assert_snapshot_pull(hub, source, names, *, force=False):
-    online = [c for c in download.snapshot_download.call_args_list if not c.kwargs.get("local_files_only")]
-    assert online == [call(source.repo_id, revision="main", allow_patterns=names, force_download=force)]
-    hub.api.model_info.assert_called_once_with(source.repo_id, revision=hub.snapshot.name, files_metadata=True)
+def assert_snapshot_pull(hub, source, names, *, force=False, update=False):
+    assert online_pulls() == [call(source.repo_id, revision="main", allow_patterns=names, force_download=force)]
+    # An update downloads the commit that the check found; only the check sets a timeout.
+    lookups = [c for c in hub.api.model_info.call_args_list if "timeout" not in c.kwargs]
+    assert lookups == ([] if update else [call(source.repo_id, revision="main", files_metadata=True)])
     hub.fetch.assert_not_called()
+
+
+def online_pulls():
+    return [c for c in download.snapshot_download.call_args_list if not c.kwargs.get("local_files_only")]
 
 
 @pytest.fixture
@@ -226,6 +235,7 @@ def test_image_dflash2_metal_pull_and_offline_serve(hub, monkeypatch, capsys, qu
     chosen, settings = serve.call_args.args
     assert chosen == model and settings.dflash
     options = runtime.server_options(chosen, settings)
+    assert options[options.index("--max-context") + 1] == "131072"
     assert "--dflash" in options
     assert options[options.index("--pos-embed-path") + 1] == str(model.with_name("pos_embed.bin"))
 
@@ -802,6 +812,7 @@ def cached_export(tmp_path, monkeypatch):
     snapshot = repo / "snapshots" / ("a" * 40)
     state = tmp_path / "default-model"
     monkeypatch.setattr(download, "default_model_file", lambda: state)
+    monkeypatch.setattr(download.hub_constants, "HF_HUB_CACHE", str(tmp_path / "cache"))
 
     def add(name, blob_name, revision=snapshot.name, symlink=True):
         path = repo / "snapshots" / revision / name
@@ -1231,7 +1242,7 @@ def test_cuda_glimmer_recommends_pulls_and_serves_the_device_variant(hub, publis
     assert model == hub.snapshot / names[0]
     assert settings.model_id == "glimmer_1_5" and settings.tokenizer == "tokenizers/glimmer_1_5"
     assert settings.dflash and settings.dflash_n_draft == 15
-    assert settings.context == (876544 if expected == "nvfp4" else 1048560)
+    assert settings.context == 1048560
     options = runtime.server_options(model, settings)
     assert options[options.index("--data-path") + 1] == str(hub.snapshot / names[1])
 
@@ -1269,6 +1280,92 @@ def test_cuda_minimum_sm_applies_to_pulls_and_listing(hub, monkeypatch, capsys, 
         assert f"cuda-int4-text [unsupported on SM{sm}]" in listing and "[recommended]" not in listing
     else:
         assert "cuda-int4-text [recommended]" in listing
+
+
+
+@pytest.mark.parametrize("sm", [None, 121])
+def test_dgx_spark_recommends_pulls_and_serves_the_merged_nvfp4_export(hub, publish_snapshot, monkeypatch, capsys, sm):
+    monkeypatch.setattr(download.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(download.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(download, "installed_backend", lambda: "cuda")
+    monkeypatch.setattr(download, "cuda_sm", lambda: sm)
+    variant = "cuda-nvfp4-text"
+    assert main(["pull", "glimmer", "--list"]) == 0
+    listing = capsys.readouterr().out
+    assert listing.count("[recommended]") == 1 and f"{variant} [recommended]" in listing
+    assert "cuda-nvfp4-text-vision" in listing
+    # The INT4 exports' AOTI libraries are x86-64 code only.
+    assert "cuda-int4-text" not in listing
+
+    source = download._model_source("1.5")
+    x86 = download.load_catalog().models["glimmer_1_5"].variants[variant]["linux-x86_64"]
+    # One merged export serves both hosts; each lists the SM its own library targets.
+    assert (source.directory, source.files) == (x86.directory, x86.files) == (variant, ["model.pte", "aoti_cuda_blob.ptd"])
+    assert (source.min_sm, source.max_sm) == (121, 121) and (x86.min_sm, x86.max_sm) == (120, 120)
+    names = [f"{variant}/{file}" for file in source.files]
+    publish_snapshot(*names)
+    assert main(["pull", "glimmer"]) == 0
+    assert_snapshot_pull(hub, source, names)
+    serve = Mock()
+    monkeypatch.setattr(runtime, "serve", serve)
+    assert main(["serve"]) == 0
+    model, settings = serve.call_args.args
+    assert model == hub.snapshot / names[0]
+    assert settings.dflash and settings.dflash_n_draft == 15 and settings.context == 1048560
+
+
+@pytest.mark.parametrize("sm,mismatch", [(90, "minimum SM121"), (130, "maximum SM121")])
+@pytest.mark.parametrize("variant", ["cuda-nvfp4-text", "cuda-nvfp4-text-vision"])
+def test_linux_aarch64_refuses_the_nvfp4_export_on_other_gpus(hub, monkeypatch, capsys, sm, mismatch, variant):
+    monkeypatch.setattr(download.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(download.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(download, "installed_backend", lambda: "cuda")
+    monkeypatch.setattr(download, "cuda_sm", lambda: sm)
+    assert main(["pull", "glimmer", "--variant", variant]) == 1
+    assert f"{variant} does not support SM{sm} ({mismatch})" in capsys.readouterr().err
+    download.snapshot_download.assert_not_called()
+    hub.api.model_info.assert_not_called()
+
+
+@pytest.mark.parametrize("machine,sm,args,exports,option", [
+    # GB300 and GH200 run the aarch64 wheel, but no published export has a library for them.
+    ("aarch64", 103, ["glimmer"], True, ""),
+    ("aarch64", 90, ["glimmer", "--variant", "cuda-nvfp4-text-vision"], True, ""),
+    ("aarch64", 103, ["glimmer", "--variant", "cuda-int4-text"], True, ""),
+    ("aarch64", 121, ["1.0"], True, " --tokenizer tokenizers/glimmer_1_0"),
+    # Another published export runs on the GPU.
+    ("aarch64", 121, ["glimmer", "--variant", "cuda-int4-text"], False, ""),
+    ("x86_64", 130, ["glimmer"], False, ""),
+    ("x86_64", 90, ["glimmer", "--variant", "metal-int4-text"], False, ""),
+    # The wheel itself does not support the GPU.
+    ("aarch64", 87, ["glimmer"], False, ""),
+    ("x86_64", 75, ["glimmer"], False, ""),
+])
+def test_pull_explains_local_export_when_no_published_export_runs_on_the_gpu(
+    hub, monkeypatch, capsys, machine, sm, args, exports, option,
+):
+    monkeypatch.setattr(download.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(download.platform, "machine", lambda: machine)
+    monkeypatch.setattr(download, "installed_backend", lambda: "cuda")
+    probe = Mock(return_value=sm)
+    monkeypatch.setattr(download, "cuda_sm", probe)
+    assert main(["pull", *args]) == 1
+    error = capsys.readouterr().err
+    assert (download.EXPORT_GUIDE in error) is exports
+    assert (f"muse-inference serve --model /path/to/model.pte{option} (add --no-dflash" in error) is exports
+    probe.assert_called_once_with()
+    download.snapshot_download.assert_not_called()
+    hub.api.model_info.assert_not_called()
+
+
+def test_cuda_platforms_match_the_oldest_gpu_each_wheel_is_built_for():
+    root = Path(__file__).resolve().parents[1]
+    parse = runpy.run_path(str(root / "packaging/linux.py"))["parse_cuda_architectures"]
+    lists = runpy.run_path(str(root / "packaging/build_manylinux.py"))["CUDA_ARCHITECTURES"]
+    assert download.CUDA_PLATFORMS == {
+        f"linux-{machine}": min(int(arch.removeprefix("sm_")) for arch in parse(spec)[0])
+        for machine, spec in lists.items()
+    }
 
 
 def test_cuda_catalog_refuses_inverted_sm_bounds():
@@ -1435,13 +1532,18 @@ def test_metal_glimmer_pulls_and_serves_the_1_5_snapshot(hub, publish_snapshot, 
     assert settings.model_id == "glimmer_1_5" and settings.dflash
     assert settings.tokenizer == "tokenizers/glimmer_1_5"
     assert settings.reasoning_efforts == ["low", "medium", "high", "xhigh"]
+    options = runtime.server_options(model, settings)
+    assert options[options.index("--max-context") + 1] == "1048576"
+
+    assert main(["serve", "--context", "32768"]) == 0
+    assert serve.call_args.args[1].context == 32768
 
 
 @pytest.mark.parametrize("variant,sm,context", [
-    ("metal-int4-text-vision", None, None),
+    ("metal-int4-text-vision", None, 1048576),
     ("cuda-int4-text-vision", 80, 1048560),
     ("cuda-int4-text-vision", 120, 1048560),
-    ("cuda-nvfp4-text-vision", 120, 876544),
+    ("cuda-nvfp4-text-vision", 120, 1048560),
 ])
 def test_1_5_vision_variant_pulls_sidecars_and_serves_offline(
     hub, publish_snapshot, monkeypatch, vision_pte, variant, sm, context,
@@ -1463,7 +1565,7 @@ def test_1_5_vision_variant_pulls_sidecars_and_serves_offline(
     assert main(pull) == 0
     assert_snapshot_pull(hub, source, names)
 
-    hub.api.model_info.side_effect = AssertionError("offline selection must not contact the Hub")
+    hub.api.model_info.side_effect = httpx.ConnectError("offline")
     assert main(pull) == 0
     serve = Mock()
     monkeypatch.setattr(runtime, "serve", serve)
@@ -1473,30 +1575,214 @@ def test_1_5_vision_variant_pulls_sidecars_and_serves_offline(
     assert settings.model_id == "glimmer_1_5" and settings.dflash
     options = runtime.server_options(model, settings)
     assert options[options.index("--pos-embed-path") + 1] == str(model.with_name("pos_embed.bin"))
+    assert options[options.index("--max-context") + 1] == str(context)
     if sm is not None:
-        assert settings.context == context and settings.dflash_n_draft == 15
+        assert settings.dflash_n_draft == 15
         assert options[options.index("--data-path") + 1] == str(model.with_name("aoti_cuda_blob.ptd"))
     else:
         assert "--data-path" not in options
     assert_snapshot_pull(hub, source, names)
 
 
-def test_main_cache_stays_offline_until_force_resolves_the_new_tip(hub, publish_snapshot):
+def test_a_cached_older_export_serves_at_its_own_context_limit(
+    hub, publish_snapshot, monkeypatch, capsys, context_pte,
+):
+    """The catalog's context is for the newest export; an older one that pull cannot update still starts."""
+    monkeypatch.setattr(download.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(download.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(download, "installed_backend", lambda: "cuda")
+    monkeypatch.setattr(download, "cuda_sm", lambda: 120)
+    names = [f"cuda-nvfp4-text/{name}" for name in ("model.pte", "aoti_cuda_blob.ptd")]
+    publish_snapshot(*names, payloads={names[0]: context_pte(876544)})
+    assert main(["pull", "glimmer"]) == 0
+    publish_snapshot(*names, commit="b" * 40, payloads={names[0]: context_pte(1048576)})
+    hub.api.model_info.side_effect = httpx.ConnectError("offline")
+    assert main(["pull", "glimmer"]) == 0  # Keeps the older download.
+    assert download.default_model().context == 1048560
+    serve = Mock()
+    monkeypatch.setattr(runtime, "serve", serve)
+    capsys.readouterr()
+
+    def served_context(*options):
+        assert main(["serve", *options]) == 0
+        model, settings = serve.call_args.args
+        args = runtime.server_options(model, settings)
+        assert args[args.index("--max-context") + 1] == str(settings.context)
+        return settings.context, "at most 876544 tokens" in capsys.readouterr().err
+
+    assert served_context() == (876544, True)
+    assert served_context("--context", "32768") == (32768, False)
+    # The worker refuses an explicit context the export cannot hold; serve does not lower it.
+    assert served_context("--context", "1048560") == (1048560, False)
+    config = hub.state.with_name("config.toml")
+    config.write_text("context = 1048560\n")
+    assert served_context("--config", str(config)) == (1048560, False)
+
+    hub.api.model_info.side_effect = None
+    assert main(["pull", "glimmer"]) == 0
+    capsys.readouterr()
+    assert served_context() == (1048560, False)
+
+
+def test_pull_updates_a_download_only_when_the_hub_files_differ(hub, publish_snapshot, capsys):
     source = download._model_source("1.5")
     name = "metal-int4-text/model.pte"
-    publish_snapshot(name)
-    old_model = download.pull("1.5")
-    publish_snapshot(name, commit="b" * 40)
+    publish_snapshot(name, payloads={name: b"one"})
+    old = download.pull("1.5")
     hub.state.unlink()  # A cache hit does not depend on a previous selection.
+
+    # A new commit with the same file is not a new export.
+    publish_snapshot(name, "README.md", commit="b" * 40, payloads={name: b"one"})
     download.snapshot_download.reset_mock()
     hub.api.model_info.reset_mock()
+    assert download.pull("1.5") == old
+    hub.api.model_info.assert_called_once_with(
+        source.repo_id, revision="main", files_metadata=True, timeout=download.HUB_CHECK_SECONDS,
+    )
+    assert online_pulls() == []
+    capsys.readouterr()
 
-    assert download.pull("1.5") == old_model
-    hub.api.model_info.assert_not_called()
-    assert all(c.kwargs.get("local_files_only") for c in download.snapshot_download.call_args_list)
+    publish_snapshot(name, commit="c" * 40, payloads={name: b"three"})
+    hub.api.model_info.reset_mock()
+    assert main(["pull", "1.5"]) == 0
+    assert "newer metal-int4-text export (5 bytes to download)" in capsys.readouterr().out
+    assert_snapshot_pull(hub, source, [name], update=True)
+    selected = download.default_model()
+    assert selected.path == hub.snapshot / name != old
+    assert selected.path.read_bytes() == b"three"
+    assert old.read_bytes() == b"one"  # A running server may still use it.
+
+    # --force downloads again whatever is there.
+    download.snapshot_download.reset_mock()
+    hub.api.model_info.reset_mock()
     assert main(["pull", "1.5", "--force"]) == 0
     assert_snapshot_pull(hub, source, [name], force=True)
-    assert download.default_model().path == hub.snapshot / name != old_model
+
+
+@pytest.mark.parametrize("variant,backend,changed", [
+    ("metal-int4-text-vision", None, "model.pte"), ("metal-int4-text-vision", None, "pos_embed.bin"),
+    ("native-int4", "rocm", "vision/vision.ptn"),
+])
+def test_pull_updates_when_any_one_file_differs(hub, publish_snapshot, monkeypatch, capsys, variant, backend, changed):
+    if backend:
+        monkeypatch.setattr(download.platform, "system", lambda: "Linux")
+        monkeypatch.setattr(download.platform, "machine", lambda: "x86_64")
+        monkeypatch.setattr(download, "installed_backend", lambda: backend)
+    names = [f"{variant}/{name}" for name in download._model_source("1.5", variant).files]
+    payloads = {name: name.encode() for name in names}
+    publish_snapshot(*names, payloads=payloads)
+    old = download.pull("1.5", variant)
+    publish_snapshot(*names, commit="b" * 40, payloads={**payloads, f"{variant}/{changed}": b"new"})
+    capsys.readouterr()
+    new = download.pull("1.5", variant)
+    assert new != old
+    assert (new.parent / changed).read_bytes() == b"new"
+    assert f"newer {variant} export (3 bytes to download)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("failure,reason", [
+    (httpx.ConnectError("no route"), "no route"),
+    (httpx.ReadTimeout(""), "ReadTimeout"),
+    (download.HubHTTPError("503 Server Error"), "503 Server Error"),
+    (OfflineModeIsEnabled("offline"), "HF_HUB_OFFLINE is set"),
+    (ImportError("socksio is not installed"), "socksio is not installed"),
+    (KeyError("id"), "id"),  # Not the Hub's JSON.
+    (None, "does not list a SHA-256"),
+])
+def test_pull_keeps_a_complete_download_when_the_hub_cannot_be_compared(
+    hub, publish_snapshot, capsys, failure, reason,
+):
+    name = "metal-int4-text/model.pte"
+    publish_snapshot(name)
+    old = download.pull("1.5")
+    publish_snapshot(name, commit="b" * 40)
+    hub.info.siblings[0].lfs = None
+    hub.api.model_info.side_effect = failure
+    download.snapshot_download.reset_mock()
+    capsys.readouterr()
+    assert main(["pull", "1.5"]) == 0
+    error = capsys.readouterr().err
+    assert "Could not check for a newer metal-int4-text export" in error and reason in error
+    assert download.default_model().path == old and online_pulls() == []
+
+
+@pytest.mark.parametrize("fallback", [False, True], ids=["raises", "returns-the-old-snapshot"])
+def test_a_failed_update_keeps_the_previous_selection(hub, publish_snapshot, capsys, fallback):
+    name = "metal-int4-text/model.pte"
+    publish_snapshot(name)
+    old = download.pull("1.5")
+    publish_snapshot(name, commit="b" * 40)
+    snapshot = download.snapshot_download.side_effect
+
+    def interrupted(*args, **kwargs):
+        if kwargs.get("local_files_only"):
+            return snapshot(*args, **kwargs)
+        if fallback:  # What snapshot_download does when it cannot resolve main again.
+            return snapshot(*args, **{**kwargs, "local_files_only": True})
+        raise httpx.ReadError("connection lost")
+
+    download.snapshot_download.side_effect = interrupted
+    capsys.readouterr()
+    assert main(["pull", "1.5"]) == 1
+    output = capsys.readouterr()
+    assert ("Could not download metal-int4-text at " + "b" * 40 if fallback else "connection lost") in output.err
+    assert "Selected artifact" not in output.out
+    assert download.default_model().path == old and old.is_file()
+
+    download.snapshot_download.side_effect = snapshot
+    assert download.pull("1.5") == hub.snapshot / name != old
+
+
+def test_moving_main_keeps_verified_exports_selectable_offline(hub, publish_snapshot, capsys):
+    text = "metal-int4-text/model.pte"
+    vision = [f"metal-int4-text-vision/{name}" for name in ("model.pte", "pos_embed.bin")]
+    pull_vision = ["pull", "1.5", "--variant", "metal-int4-text-vision"]
+    publish_snapshot(text, *vision)
+    old_text = download.pull("1.5")
+    old_vision = download.pull("1.5", "metal-int4-text-vision")
+
+    # Updating text moves the cached main to a snapshot without the vision files.
+    publish_snapshot(text, *vision, commit="b" * 40)
+    new_text = download.pull("1.5")
+    assert new_text != old_text
+    hub.api.model_info.side_effect = httpx.ConnectError("offline")
+    assert main(pull_vision) == 0
+    assert download.default_model().path == old_vision
+    capsys.readouterr()
+    assert main(["pull", "1.5", "--list"]) == 0
+    listing = capsys.readouterr().out
+    assert "metal-int4-text-vision [downloaded] [selected]" in listing
+    # The current export wins over the older verified copy of the same variant.
+    assert download.pull("1.5") == new_text
+
+    # An older copy that is no longer complete is not offered.
+    old_vision.unlink()
+    assert main(pull_vision) == 1
+
+    # Online, the other variant is updated too.
+    hub.api.model_info.side_effect = None
+    assert download.pull("1.5", "metal-int4-text-vision") == hub.snapshot / vision[0]
+
+
+def test_an_interrupted_update_keeps_the_older_export_selectable_offline(hub, publish_snapshot):
+    names = [f"metal-int4-text-vision/{name}" for name in ("model.pte", "pos_embed.bin")]
+    publish_snapshot(*names)
+    old = download.pull("1.5", "metal-int4-text-vision")
+    publish_snapshot(*names, commit="b" * 40)
+    snapshot = download.snapshot_download.side_effect
+
+    def interrupted(*args, **kwargs):
+        path = snapshot(*args, **kwargs)
+        if not kwargs.get("local_files_only"):
+            (hub.snapshot / names[1]).unlink()  # main has moved, but only some files arrived.
+            raise httpx.ReadError("connection lost")
+        return path
+
+    download.snapshot_download.side_effect = interrupted
+    assert main(["pull", "1.5", "--variant", "metal-int4-text-vision"]) == 1
+    hub.state.unlink()
+    hub.api.model_info.side_effect = httpx.ConnectError("offline")
+    assert download.pull("1.5", "metal-int4-text-vision") == old
 
 
 def test_verified_main_snapshot_with_plain_files_is_reusable_offline(hub, publish_snapshot):
@@ -1507,7 +1793,7 @@ def test_verified_main_snapshot_with_plain_files_is_reusable_offline(hub, publis
     model.unlink()
     model.write_bytes(contents)  # Hub caches need not support symlinks.
     hub.state.unlink()
-    hub.api.model_info.side_effect = AssertionError("verified cache must not contact the Hub")
+    hub.api.model_info.side_effect = httpx.ConnectError("offline")
     assert download.pull("glimmer") == model
     assert download.default_model().sha256 == {"model.pte": hashlib.sha256(contents).hexdigest()}
 
@@ -2129,7 +2415,7 @@ def test_rocm_glimmer_pulls_1_5_with_vision_and_dflash2(hub, publish_snapshot, r
     assert saved.vision == "vision/vision.ptn" and saved.dflash_draft == "dflash2.ptn"
     assert saved.native_kv_storage == "q4_1"
 
-    hub.api.model_info.side_effect = AssertionError("must reuse the cached export offline")
+    hub.api.model_info.side_effect = httpx.ConnectError("offline")
     assert main(["pull", "1.5"]) == 0
     assert download.default_model() == saved
     assert main(["pull", "glimmer", "--list"]) == 0
@@ -2145,7 +2431,10 @@ def test_rocm_glimmer_pulls_1_5_with_vision_and_dflash2(hub, publish_snapshot, r
     assert settings.native_vision_ptn == str(directory / "vision/vision.ptn")
     assert settings.dflash and settings.dflash_draft == str(directory / "dflash2.ptn")
     assert settings.dflash_n_draft == 7
-    assert settings.native_kv_storage == "q4_1" and settings.context == 131072
+    assert settings.native_kv_storage == "q4_1"
+    assert settings.context == 1048576
+    assert main(["serve", "--context", "32768"]) == 0
+    assert serve.call_args.args[1].context == 32768
     assert main(["serve", "--native-kv-storage", "fp16", "--no-dflash"]) == 0
     assert serve.call_args.args[1].native_kv_storage == "fp16" and not serve.call_args.args[1].dflash
 
@@ -2267,6 +2556,7 @@ def test_each_native_variant_serves_with_its_own_draft(hub, monkeypatch, variant
     assert main(["serve"]) == 0
     settings = serve.call_args.args[1]
     assert settings.dflash and settings.dflash_n_draft == 7
+    assert settings.context == 131072
     assert settings.dflash_draft == str(hub.snapshot / folder / draft)
     assert settings.native_vision_ptn == str(hub.snapshot / folder / "vision.ptn")
 

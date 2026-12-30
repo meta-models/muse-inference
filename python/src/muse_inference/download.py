@@ -16,14 +16,17 @@ import httpx
 from huggingface_hub import (
     CacheNotFound,
     HfApi,
+    ModelInfo,
     hf_hub_download,
     scan_cache_dir,
     snapshot_download,
     try_to_load_from_cache,
 )
+from huggingface_hub import constants as hub_constants
 from huggingface_hub.errors import (
     GatedRepoError,
     LocalEntryNotFoundError,
+    OfflineModeIsEnabled,
     RepositoryNotFoundError,
     RevisionNotFoundError,
 )
@@ -50,6 +53,10 @@ try:
     from httpx2 import HTTPError as HubHTTPError
 except ImportError:
     HubHTTPError = httpx.HTTPError
+
+
+# Timeout of each connection and read when pull checks the Hub for a newer export.
+HUB_CHECK_SECONDS = 10
 
 
 class PulledModel(ModelExport):
@@ -89,9 +96,15 @@ def cuda_sm() -> int | None:
         return None
 
 
+# Linux hosts whose CUDA exports may set device-specific selection or compatibility rules,
+# with the oldest SM their wheel is built for.
+CUDA_PLATFORMS = {"linux-x86_64": 80, "linux-aarch64": 90}
+EXPORT_GUIDE = "https://github.com/pytorch/executorch/tree/main/examples/models/muse-glimmer#readme"
+
+
 def _cuda_variants(model: ModelVersion, target: str, engines: set[str]) -> dict[str, ModelSource]:
     """CUDA exports with device-specific selection or compatibility rules."""
-    if target != "linux-x86_64" or "pte" not in engines:
+    if target not in CUDA_PLATFORMS or "pte" not in engines:
         return {}
     return {
         name: source
@@ -117,6 +130,28 @@ def _variant_for_device(
         if source.prefer_from_sm is not None and source.prefer_from_sm <= sm
     )
     return max(choices, default=(0, default))[1], sm
+
+
+def _export_hint(model: ModelVersion, target: str, engines: set[str], sm: int | None) -> str:
+    """How to run a model on a GPU the CUDA worker supports but no catalog export does."""
+    oldest = CUDA_PLATFORMS.get(target)
+    if oldest is None or "pte" not in engines:
+        return ""
+    if sm is None:
+        sm = cuda_sm()
+    if sm is not None and sm < oldest:
+        return ""
+    sources = [locations[target] for locations in model.variants.values() if target in locations]
+    if any(source.runs_on() in engines and not source.sm_mismatch(sm) for source in sources):
+        return ""
+    # serve assumes Glimmer 1.5's tokenizer for a local model.
+    tokenizer = model.serving.tokenizer
+    option = f" --tokenizer {tokenizer}" if tokenizer not in (None, "tokenizers/glimmer_1_5") else ""
+    return (
+        f" No prebuilt export of this model supports this GPU yet. To export one on this machine, follow {EXPORT_GUIDE} "
+        f"and then run muse-inference serve --model /path/to/model.pte{option} "
+        "(add --no-dflash if you export without a DFlash draft)."
+    )
 
 
 def unservable(version: str, variant: str, target: str, engine: str) -> str:
@@ -161,7 +196,7 @@ def _model_source(
             raise ValueError(f"No default variant for {target}. Choose one with --variant.")
         raise ValueError(
             f"Model version {version!r} is not supported on this platform ({target}). "
-            f"Supported platforms: {', '.join(sorted(supported))}."
+            f"Supported platforms: {', '.join(sorted(supported))}.{_export_hint(model, target, engines, sm)}"
         )
     if variant not in model.variants:
         raise ValueError(
@@ -172,7 +207,7 @@ def _model_source(
     if target not in sources:
         raise ValueError(
             f"Model version {version!r} variant {variant!r} is not supported on this platform ({target}). "
-            f"Supported platforms: {', '.join(sorted(sources))}."
+            f"Supported platforms: {', '.join(sorted(sources))}.{_export_hint(model, target, engines, sm)}"
         )
     source = sources[target]
     engine = source.engine or engine_of(source.files, source.vision)
@@ -182,7 +217,7 @@ def _model_source(
         raise ValueError(unservable(version, variant, target, engine))
     if mismatch := source.sm_mismatch(sm):
         fallback = model.default_for(target, engines)
-        hint = ""
+        hint = _export_hint(model, target, engines, sm)
         alternative = model.variants.get(fallback, {}).get(target) if fallback else None
         if alternative and fallback != variant and not alternative.sm_mismatch(sm):
             hint = f" Run muse-inference pull {requested_name} --variant {fallback}."
@@ -298,8 +333,31 @@ def _local_export(source: ModelSource, *, allow_partial: bool = False) -> tuple[
         # A pull fetches only the files an export lists, and huggingface_hub 2.x calls such a snapshot
         # incomplete. Then look the listed files up one by one; nothing else in the repository matters.
         snapshot = _cached_snapshot(source, allow_partial=allow_partial) if source.files is not None else None
-        if snapshot is None:
-            return None
+    local = _snapshot_export(source, snapshot) if snapshot is not None else None
+    if not _follows_release_branch(source) or (_is_complete(local) and _cached_source(source, snapshot)):
+        return local
+    # Updating one variant, or an interrupted update of this one, moves the cached main away from
+    # an export that is still complete in the snapshot it was verified in.
+    verified = (_snapshot_export(source, path) for path in _verified_snapshots(source))
+    return next((export for export in verified if _is_complete(export)), local)
+
+
+def _is_complete(local: tuple[Path, list[Path]] | None) -> bool:
+    return local is not None and all(path.is_file() for path in local[1])
+
+
+def _verified_snapshots(source: ModelSource) -> list[Path]:
+    """Cached snapshots that hold a verified copy of a release-branch export, last verified first."""
+    snapshots = Path(hub_constants.HF_HUB_CACHE) / f"models--{source.repo_id.replace('/', '--')}" / "snapshots"
+    if not snapshots.is_dir():
+        return []
+    receipts = {path: _release_receipt(source, path) for path in snapshots.iterdir()}
+    verified = [path for path in receipts if _cached_source(source, path) is not None]
+    return sorted(verified, key=lambda path: receipts[path].stat().st_mtime_ns, reverse=True)
+
+
+def _snapshot_export(source: ModelSource, snapshot: Path) -> tuple[Path, list[Path]] | None:
+    """An export's model file and all its files in one snapshot, whether or not each is there."""
     directory = snapshot / source.directory
     if source.files is None:
         # Older/custom catalogs discover filenames online. Still expose their cached files.
@@ -646,15 +704,51 @@ def _cached_source(source: ModelSource, snapshot: Path) -> ModelSource | None:
     return source.model_copy(update={"sha256": digests})
 
 
+def _newer_release(cached: ModelSource, source: ModelSource) -> ModelInfo | None:
+    """The Hub's main when its files differ from a verified download, or None to use the download.
+
+    A complete download stays usable when the Hub cannot say: offline, or with no digest to compare."""
+    if not _follows_release_branch(source):
+        return None  # A pinned commit or digest does not move.
+    names = {name: str(PurePosixPath(source.directory) / name) for name in cached.sha256}
+    try:
+        info = HfApi().model_info(
+            source.repo_id, revision=source.revision, files_metadata=True, timeout=HUB_CHECK_SECONDS,
+        )
+        siblings = {file.rfilename: file for file in info.siblings}
+        hub = {
+            name: getattr(getattr(siblings.get(path), "lfs", None), "sha256", None) for name, path in names.items()
+        }
+        if not all(isinstance(digest, str) for digest in hub.values()):
+            raise ValueError("the Hub does not list a SHA-256 for each of its files")
+    except Exception as error:  # Whatever a proxy, a login page or the Hub does, the download is complete.
+        reason = "HF_HUB_OFFLINE is set" if isinstance(error, OfflineModeIsEnabled) else str(error).rstrip(".")
+        print(
+            f"Could not check for a newer {source.directory} export: {reason or type(error).__name__}. "
+            "Using the downloaded one.",
+            file=sys.stderr, flush=True,
+        )
+        return None
+    changed = [names[name] for name, digest in hub.items() if digest != cached.sha256[name]]
+    if not changed:
+        return None
+    size = _download_size(changed, {name: siblings[name].size for name in changed})
+    print(f"The Hub has a newer {source.directory} export ({size} to download).", flush=True)
+    return info
+
+
 def pull(version: str, variant: str | None = None, force: bool = False) -> Path:
     source = _model_source(version, variant)
+    newer = None
     if not force and source.files is not None:
         local = _local_export(source)
-        complete = local is not None and all(p.is_file() for p in local[1])
+        complete = _is_complete(local)
         if complete:
             snapshot = _snapshot_root(local[0], source)
             cached_source = _cached_source(source, snapshot)
-            if cached_source is not None and _cached_files_match(cached_source, local[1], snapshot):
+            if cached_source is not None:
+                newer = _newer_release(cached_source, source)
+            if cached_source is not None and newer is None and _cached_files_match(cached_source, local[1], snapshot):
                 model = local[0]
                 _save_default(model, cached_source)
                 print(f"Using downloaded model: {model.name}", flush=True)
@@ -675,12 +769,20 @@ def pull(version: str, variant: str | None = None, force: bool = False) -> Path:
         # and record its local branch ref so a subsequent pull can find the snapshot offline.
         snapshot = None
         if _follows_release_branch(source):
+            info = newer or HfApi().model_info(repo_id, revision=source.revision, files_metadata=True)
             print(f"Downloading {source.directory} from {source.revision}", flush=True)
             snapshot = Path(snapshot_download(
                 repo_id, revision=source.revision, force_download=force,
                 allow_patterns=[str(PurePosixPath(source.directory) / name) for name in source.files],
             ))
-        info = HfApi().model_info(repo_id, revision=snapshot.name if snapshot else source.revision, files_metadata=True)
+            # When it cannot reach the Hub again, snapshot_download returns the older snapshot it has.
+            if snapshot.name != info.sha:
+                raise ValueError(
+                    f"Could not download {source.directory} at {info.sha}: the Hub did not return that commit again. "
+                    "An earlier download and selection are unchanged. Run pull again."
+                )
+        else:
+            info = HfApi().model_info(repo_id, revision=source.revision, files_metadata=True)
         files = {file.rfilename: file.size for file in info.siblings}
         filename = _select_model(files, source.directory, source.vision)
         _check_servable(filename, f"{version!r} export {filename!r}")
@@ -703,8 +805,6 @@ def pull(version: str, variant: str | None = None, force: bool = False) -> Path:
                 raise ValueError(f"{repo_id} {name} at {info.sha} does not match the model catalog's SHA-256.")
         if snapshot is not None:
             # Pin bytes to this pull's resolved snapshot, not to a digest baked into the wheel.
-            if info.sha != snapshot.name:
-                raise ValueError("The Hub returned metadata for a different snapshot.")
             for name in required:
                 digest = hub_digests.get(name)
                 if not isinstance(digest, str) or not SHA256_DIGEST.fullmatch(digest):

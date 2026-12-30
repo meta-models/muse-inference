@@ -103,6 +103,10 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+          # Only the Glimmer 1.5 Metal export supports this long-context regression.
+          MUSE_INFERENCE_METAL_LONG_CONTEXT_MODEL: >-
+            ${{ matrix.python == '3.13' && vars.MUSE_INFERENCE_MG1_0_METAL_TOKENIZER != 'tokenizers/glimmer_1_0'
+                && inputs.model-path || '' }}
         run: python -m pytest tests -q --junitxml=reports/pytest.xml
       - name: Smoke test the installed wheel with a live model
         if: matrix.python == '3.13'

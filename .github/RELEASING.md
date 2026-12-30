@@ -25,7 +25,7 @@ the default cache format for a pulled native variant. The
 ExecuTorch revision the wheels pin serves native vision; the CI image smoke
 still covers only the CUDA `.pte` export.
 
-The `glimmer` alias points to `glimmer_1_5`. Its text exports support Metal and CUDA. The ROCm wheel selects `native-int4` with vision and DFlash2. Keep `"1.0": glimmer_1_0` and its exports. A pull saves the selected model, tokenizer and companions together. Bare `serve` uses that selection offline. Updating the wheel alone does not change a user's existing selection.
+The `glimmer` alias points to `glimmer_1_5`. Its text exports support Metal and CUDA. The ROCm wheel selects `native-int4` with vision and DFlash2. Keep `"1.0": glimmer_1_0` and its exports. A pull saves the selected model, tokenizer and companions together. Bare `serve` uses that selection offline. Updating the wheel or the Hub alone does not change a user's existing selection. The next `pull` of a Glimmer 1.5 export compares its SHA-256 with `main` on the Hub and downloads the files that changed.
 
 The canonical name is the default OpenAI model ID. Glimmer 1.0 sets `serving.model_id` for existing API clients. A release profile supplies the worker, tokenizer, tool parser and agent reasoning levels. A variant inherits the profile and can override individual fields, including its API ID. An empty `reasoning_efforts` list disables reasoning controls in agent launches.
 
@@ -353,6 +353,18 @@ The live smoke serves a local path with the package's default profile, Glimmer
 `MUSE_INFERENCE_MG1_0_ROCM_TOKENIZER` to `tokenizers/glimmer_1_0`; unset it once
 the runner's model moves to Glimmer 1.5. The matching `*_SMOKE_BUDGET_SCALE`
 variable multiplies the smoke's per-turn token budgets.
+
+On Mac, the Python 3.13 wheel tests also use the Glimmer 1.5 Metal export for
+[the long-context regression](../tests/test_metal_long_context.py). It checks the
+1,048,576-token catalog default and the 917,504-token eight-session case. Both
+send short prompts: they verify startup and admission, not full-window inference.
+To run it locally with the wheel installed:
+
+```sh
+MUSE_INFERENCE_METAL_LONG_CONTEXT_MODEL=/path/to/metal-int4-text/model.pte \
+  python -m pytest -q tests/test_metal_long_context.py
+```
+
 PyPI-only promotion does not build or smoke-test, so it needs none of the paths.
 The separate CUDA image regression still tests the catalog's `pull` and `serve`
 semantics; it never supplies a missing path for the generic wheel smoke.

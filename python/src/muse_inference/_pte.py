@@ -1,12 +1,15 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Read method names, not model weights, from an ExecuTorch ET12 Program."""
+"""Read method names and constants, not model weights, from an ExecuTorch ET12 Program."""
 
 from __future__ import annotations
 
 import struct
+from collections.abc import Iterator
 from typing import BinaryIO
+
+INT = 2  # schema/program.fbs: KernelTypes.Int
 
 
 class _Program:
@@ -36,7 +39,7 @@ class _Program:
             raise ValueError("Invalid FlatBuffer offset")
         return pos + delta
 
-    def field_target(self, table: int, slot: int) -> int:
+    def field(self, table: int, slot: int, size: int = 4) -> int:
         # FlatBuffers may reuse a vtable *after* its table (signed displacement).
         vtable = table - int.from_bytes(self.read(table, 4), "little", signed=True)
         vsize, object_size = struct.unpack("<HH", self.read(vtable, 4))
@@ -46,13 +49,17 @@ class _Program:
                 or not (vtable + vsize <= table or table + object_size <= vtable)):
             raise ValueError("Invalid FlatBuffer vtable")
         field = int.from_bytes(self.read(vtable + 4 + 2 * slot, 2), "little")
-        if field % 4 or not 4 <= field <= object_size - 4:
+        if field % min(size, 4) or not 4 <= field <= object_size - size:
             raise ValueError("Missing or invalid PTE field")
-        return self.target(table + field)
+        return table + field
 
-    def has_vision_encoder(self) -> bool:
+    def field_target(self, table: int, slot: int) -> int:
+        return self.target(self.field(table, slot))
+
+    def plans(self) -> Iterator[tuple[str, int]]:
+        """Each method's name and ExecutionPlan table."""
         if self.read(4, 4) != b"ET12":
-            return False
+            raise ValueError("Not an ET12 program")
         root = self.target(0)
         # schema/extended_header.h: eh00 restricts all FlatBuffer offsets to
         # program_size, excluding the (potentially many GB of) appended segments.
@@ -69,29 +76,50 @@ class _Program:
                 raise ValueError("Truncated PTE segments")
             self.start, self.end = 8 + length, program_size
         elif header.startswith(b"eh"):
-            return False  # Unknown extended-header format.
+            raise ValueError("Unknown extended PTE header")
 
         # schema/program.fbs: Program.execution_plan (slot 1) is a vector of
         # ExecutionPlan tables; ExecutionPlan.name (slot 0) is a UTF-8 string.
         plans = self.field_target(root, 1)
         count = self.uint32(plans)
         if count > 256:  # Capability probing must have bounded work even for bad inputs.
-            return False
+            raise ValueError("Too many PTE methods")
         self.check(plans + 4, 4 * count)
-        found = False
         for index in range(count):
             plan = self.target(plans + 4 + 4 * index)
             name = self.field_target(plan, 0)
             size = self.uint32(name)
             if not 0 < size <= 256:
-                return False
+                raise ValueError("Invalid PTE method name")
             data = self.read(name + 4, size + 1)
             if data[-1] != 0 or b"\0" in data[:-1]:
-                return False
-            found |= data[:-1].decode("utf-8") == "vision_encoder"
-        return found
+                raise ValueError("Invalid PTE method name")
+            yield data[:-1].decode("utf-8"), plan
+
+    def constant_int(self, plan: int) -> int:
+        """The integer a constant method returns: the value (slot 2) its only output (slot 4) names."""
+        values, outputs = self.field_target(plan, 2), self.field_target(plan, 4)
+        if self.uint32(outputs) != 1:
+            raise ValueError("Expected one PTE output")
+        index = self.uint32(outputs + 4)
+        if index >= self.uint32(values):
+            raise ValueError("PTE output outside values")
+        value = self.target(values + 4 + 4 * index)
+        if self.read(self.field(value, 0, 1), 1)[0] != INT:
+            raise ValueError("Expected an integer PTE output")
+        return int.from_bytes(self.read(self.field(self.field_target(value, 1), 0, 8), 8), "little", signed=True)
 
 
 def has_vision_encoder(file: BinaryIO) -> bool:
     """Probe just the plan directory; the worker validates the executable itself."""
-    return _Program(file).has_vision_encoder()
+    # Read every name, so a directory truncated after the vision method is still an error.
+    return "vision_encoder" in [name for name, _ in _Program(file).plans()]
+
+
+def max_context(file: BinaryIO) -> int | None:
+    """The longest context the export declares, or None when it declares none."""
+    program = _Program(file)
+    for name, plan in program.plans():
+        if name == "get_max_context_len":
+            return program.constant_int(plan)
+    return None

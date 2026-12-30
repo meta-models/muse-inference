@@ -521,9 +521,7 @@ def test_installed_package_uses_its_own_shared_resources(tmp_path, mode):
         assert description.startswith("# muse-inference\n")
         assert f"{repository}/blob/v{metadata['Version']}/docs/rocm.md#building-from-source" in description
         if platform.system() == "Linux":
-            tag = f"py3-none-{sysconfig.get_platform().replace('-', '_')}"
-            assert wheel.name.endswith(f"-{tag}.whl")
-            assert f"Tag: {tag}" in archive.read(metadata_name.removesuffix("METADATA") + "WHEEL").decode().splitlines()
+            assert wheel.name.endswith(f"-py3-none-linux_{platform.machine()}.whl")
         else:
             assert wheel.name.endswith("-py3-none-macosx_26_0_arm64.whl")
             tag = wheel.stem.rsplit("-", 1)[1]

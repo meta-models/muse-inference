@@ -18,7 +18,7 @@ from importlib import metadata
 from pathlib import Path
 from typing import NamedTuple
 
-from ._pte import has_vision_encoder
+from ._pte import has_vision_encoder, max_context
 from .catalog import DFLASH_DRAFTS
 from .config import Settings
 from .resources import installed_backend, installed_rocm_version, native_dir, resource_path
@@ -34,6 +34,17 @@ def supports_images(model: Path) -> bool:
     except (OSError, ValueError):
         # An unavailable or unrecognized export must not enable vision or block text startup.
         return False
+
+
+def context_limit(model: Path) -> int | None:
+    """The longest context a .pte export was built for, or None when it cannot be read."""
+    try:
+        with model.open("rb") as file:
+            limit = max_context(file)
+    except (OSError, ValueError):
+        # The worker reports an export it cannot load.
+        return None
+    return limit if limit is not None and limit > 1 else None
 
 
 def accepts_images(model: Path, settings: Settings) -> bool:
@@ -334,6 +345,8 @@ def server_options(model: Path, settings: Settings) -> list[str]:
         "--port",
         str(settings.port),
     ]
+    if settings.preserve_tool_names:
+        options.append("--preserve-tool-names")
     if settings.prefix_cache_entries > 0 and settings.prefix_checkpoint_prompt_end == "every":
         options.extend(["--prefix-checkpoint-prompt-end", "every"])
     options.extend(default_max_tokens_options(settings))

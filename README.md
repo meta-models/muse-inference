@@ -16,7 +16,7 @@ source .venv/bin/activate
 <details>
 <summary>CUDA prerequisites</summary>
 
-Use x86-64 Linux with glibc 2.34 or newer and an NVIDIA driver that supports CUDA 13.2.
+Use x86-64 Linux or DGX Spark (aarch64 Linux), with glibc 2.34 or newer and an NVIDIA driver that supports CUDA 13.2.
 
 </details>
 
@@ -63,7 +63,7 @@ muse-inference pull glimmer_1_5 --variant metal-int4-text-vision
 # CUDA INT4 (SM80+)
 muse-inference pull glimmer_1_5 --variant cuda-int4-text-vision
 
-# CUDA NVFP4 (SM120 only)
+# CUDA NVFP4 (SM120, and SM121 on DGX Spark)
 muse-inference pull glimmer_1_5 --variant cuda-nvfp4-text-vision
 ```
 
