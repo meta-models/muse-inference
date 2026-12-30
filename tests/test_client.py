@@ -198,3 +198,25 @@ def test_chat_reports_server_measurements(monkeypatch, capsys):
     monkeypatch.setattr(httpx, "post", post)
     assert Client(timings=True).chat([])["timings"] == {"ttft_ms": 180, "decode_tok_s": 42}
     assert capsys.readouterr().err == "TTFT 180.0 ms | prefill n/a | decode 42.0 tok/s\n"
+
+
+@pytest.mark.parametrize("header", [
+    "{invalid json",
+    "null",
+    "[]",
+    '{"ttft_ms": "unavailable"}',
+    '{"ttft_ms": 180, "decode_tok_s": []}',
+])
+def test_invalid_timing_header_preserves_completion(monkeypatch, capsys, header):
+    completion = {"choices": [{"message": {"content": "ok"}}]}
+    response = httpx.Response(
+        200,
+        request=httpx.Request("POST", "http://localhost"),
+        json=completion,
+        headers={"x-muse-inference-timings": header},
+    )
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: response)
+
+    assert Client(timings=True).chat([]) == completion
+    assert Client(timings=True).generate("Hi") == "ok"
+    assert capsys.readouterr().err == "server timings unavailable\n" * 2
