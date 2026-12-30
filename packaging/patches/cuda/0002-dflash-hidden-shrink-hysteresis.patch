@@ -1,0 +1,36 @@
+# Add hysteresis before shrinking DFlash DeviceRows hidden buffer
+#
+# In speculate(), reserve() doubles capacity whenever a mixed batch pushes an
+# owner slightly above block_ + 1 rows, and an immediate shrink(block_ + 1)
+# frees and reallocates the buffer on every subsequent cycle.
+#
+# Only call hidden.shrink(keep_rows, ...) when capacity exceeds 4 * keep_rows
+# so large prompt-tail buffers are still released while small mixed-batch
+# overshoots avoid per-cycle pool churn. DeviceRows::shrink's contract is
+# unchanged.
+#
+diff --git a/examples/models/muse-glimmer/runtime/cuda_dflash_executor.cpp b/examples/models/muse-glimmer/runtime/cuda_dflash_executor.cpp
+index b04e919..46f5ee0 100644
+--- a/examples/models/muse-glimmer/runtime/cuda_dflash_executor.cpp
++++ b/examples/models/muse-glimmer/runtime/cuda_dflash_executor.cpp
+@@ -2093,11 +2093,16 @@ MuseGlimmerCudaDFlashExecutor::speculate(
+       return DraftStatus::Failed;
+     }
+     // The verdict readback synchronized the stream, so nothing still reads the
+-    // consumed rows: give back what a prompt tail grew them to, keeping room
+-    // for a mixed batch's full block and next row.
++    // consumed rows: release large buffers left by a prompt tail while keeping
++    // headroom above block_ + 1 so mixed batches slightly larger than one block
++    // do not thrash free/allocate every cycle.
++    const std::size_t keep_rows = static_cast<std::size_t>(block_ + 1);
++    const std::size_t shrink_threshold = keep_rows * 4;
+     for (const auto owner : owners) {
+-      if (!sessions_.at(owner).hidden.shrink(
+-              block_ + 1,
++      auto& hidden = sessions_.at(owner).hidden;
++      if (hidden.capacity() > shrink_threshold &&
++          !hidden.shrink(
++              keep_rows,
+               ::executorch::extension::cuda::getCallerStream().value_or(
+                   cudaStreamPerThread))) {
+         return DraftStatus::Failed;
