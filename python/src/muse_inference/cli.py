@@ -18,6 +18,7 @@ UNADVERTISED_SETTINGS = frozenset({
     "tokenizer", "kv_storage", "helion_kernels", "helion_attention", "device_optimized_linears", "native_device",
     "native_dflash_on_cpu", "dflash_draft", "native_dflash_stats", "native_dflash_max_verify_rows",
     "native_cpu_threads", "native_kv_storage", "native_vision_ptn", "default_max_tokens", "preserve_tool_names",
+    "image",
 })
 
 
@@ -172,6 +173,11 @@ by the client on each request.""",
         help=f"Speculative decoding; requires a matching model (default: selected model's mode, otherwise {dflash_mode} "
         "for a .pte; a .ptn uses it when a draft is set or found next to the model)",
     )
+    command.add_argument(
+        "--image", action=argparse.BooleanOptionalAction, default=None,
+        help="Image and video prompts for a model with a vision encoder; --no-image serves text only and never loads "
+        "the encoder (default: selected model's mode, otherwise on)",
+    )
     command.add_argument("--dflash-n-draft", type=int, help=f"Draft tokens per step; 0 uses the model's maximum (default: {default_value('dflash_n_draft')})")
     command.add_argument(
         "--kv-storage",
@@ -297,7 +303,7 @@ def main(argv: list[str] | None = None) -> int:
             print("Run muse-inference serve to start serving.")
             return 0
 
-        from .glimmer import context_limit
+        from .glimmer import accepts_images, context_limit, has_vision_program
         from .runtime import check_platform, resolve_model, serve
 
         values = config_overrides(args.config) if args.config else {}
@@ -370,6 +376,10 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr, flush=True,
                 )
                 settings = settings.model_copy(update={"context": limit})
+        if values.get("image") and not accepts_images(model, settings):
+            if has_vision_program(model):
+                raise ValueError(f"Images need the export's pos_embed.bin next to {model.name}.")
+            print("This model does not take images; serving text only.", file=sys.stderr, flush=True)
         print(f"Model: {model.absolute()}", file=sys.stderr, flush=True)
         print(
             f"Config: {settings.model_dump_json(exclude={'model'}, indent=2)}",

@@ -525,7 +525,11 @@ def remove_model(version: str | None = None, variant: str | None = None) -> Path
         for path in files & paths:
             users.setdefault(path, []).append(label)
     is_selection = selected is not None and _entry_path(selected.path) == model and (
-        version is None or {export_file(model.parent, name) for name in selected.files or [model.name]} == paths
+        version is None or (
+            {export_file(model.parent, name) for name in selected.files or [model.name]} == paths
+            # Variants with the same files can differ in serving images.
+            and selected.image in (None, source.image)
+        )
     )
     if selected is not None and not is_selection and _entry_path(selected.path).parent == model.parent:
         for name in selected.files or [selected.path.name]:

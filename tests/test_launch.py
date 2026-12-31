@@ -709,6 +709,51 @@ def test_missing_webui_has_install_instructions(monkeypatch):
         webui.launch_open_webui(Path("unused.pte"), load_settings({}))
 
 
+@pytest.mark.parametrize("system", ["Linux", "Darwin"])
+def test_no_image_serves_a_vision_pte_as_text_only(tmp_path, monkeypatch, vision_pte, system):
+    monkeypatch.setattr(glimmer.platform, "system", lambda: system)
+    monkeypatch.setattr(glimmer, "launcher_help", lambda: "--image, --no-image")
+    model = tmp_path / "model.pte"
+    model.write_bytes(vision_pte)
+    table = tmp_path / "pos_embed.bin"
+    table.touch()
+    (tmp_path / "aoti_cuda_blob.ptd").touch()
+    on, off = load_settings({}), load_settings({"image": False})
+    options = glimmer.server_options(model, on)
+    assert options[options.index("--pos-embed-path") + 1] == str(table)
+    assert "--no-image" not in options and glimmer.accepts_images(model, on)
+    for present in (True, False):
+        # The encoder stays off with or without the position table that images need.
+        if not present:
+            table.unlink()
+        options = glimmer.server_options(model, off)
+        assert "--no-image" in options and "--pos-embed-path" not in options
+        assert not glimmer.accepts_images(model, off)
+    monkeypatch.setattr(glimmer, "launcher_help", lambda: "")
+    with pytest.raises(ValueError, match="no --no-image"):
+        glimmer.server_options(model, off)
+
+
+@pytest.mark.parametrize("system", ["Linux", "Darwin"])
+@pytest.mark.parametrize("image", [True, False])
+def test_a_text_only_pte_serves_the_same_with_images_on_or_off(tmp_path, monkeypatch, text_pte, system, image):
+    monkeypatch.setattr(glimmer.platform, "system", lambda: system)
+    monkeypatch.setattr(glimmer, "launcher_help", lambda: "")
+    model = tmp_path / "model.pte"
+    model.write_bytes(text_pte)
+    (tmp_path / "aoti_cuda_blob.ptd").touch()
+    options = glimmer.server_options(model, load_settings({"image": image}))
+    assert not {"--image", "--no-image", "--pos-embed-path"} & set(options)
+    assert not glimmer.accepts_images(model, load_settings({"image": image}))
+
+
+def test_no_image_leaves_out_a_ptn_vision_package(tmp_path):
+    model = tmp_path / "model.ptn"
+    settings = load_settings({"native_vision_ptn": "/models/vision.ptn", "image": False})
+    assert glimmer.native_vision_options(settings) == []
+    assert not glimmer.accepts_images(model, settings)
+
+
 @pytest.mark.parametrize(("vision", "images"), [(True, True), (False, False)])
 def test_open_webui_offers_images_for_a_ptn_with_a_vision_package(tmp_path, vision, images):
     # The agent launchers and Open WebUI decide image support the same way.

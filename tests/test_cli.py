@@ -412,6 +412,37 @@ def test_no_dflash_overrides_enabled_config(tmp_path, monkeypatch):
     assert serve.call_args.args[1].dflash is False
 
 
+@pytest.mark.parametrize(("config", "flags", "image"), [
+    ("", [], True), ("", ["--image"], True), ("", ["--no-image"], False),
+    ("image = false", [], False), ("image = false", ["--image"], True),
+])
+def test_serve_images_are_on_unless_turned_off(tmp_path, monkeypatch, capsys, config, flags, image):
+    from muse_inference import runtime
+
+    model = tmp_path / "model.pte"
+    model.write_bytes(b"test model")
+    path = tmp_path / "config.toml"
+    path.write_text(config)
+    serve = Mock()
+    monkeypatch.setattr(runtime, "serve", serve)
+    assert main(["serve", "--config", str(path), "--model", str(model), *flags]) == 0
+    assert serve.call_args.args[1].image is image
+    # Asking for images from a text-only model says so and serves it.
+    assert ("does not take images" in capsys.readouterr().err) is ("--image" in flags)
+
+
+def test_asking_for_images_names_a_missing_position_table(tmp_path, monkeypatch, capsys, vision_pte):
+    from muse_inference import runtime
+
+    model = tmp_path / "model.pte"
+    model.write_bytes(vision_pte)
+    serve = Mock()
+    monkeypatch.setattr(runtime, "serve", serve)
+    assert main(["serve", "--model", str(model), "--image"]) == 1
+    assert "pos_embed.bin next to model.pte" in capsys.readouterr().err
+    serve.assert_not_called()
+
+
 @pytest.mark.parametrize("setting", [
     "port = 0", "concurrency = -1", "unknown = 1", "backends = 1",
     "[backends.cdua]\ncontext = 4096", "[backends.cuda]\nunknown = 1",

@@ -66,6 +66,8 @@ class ModelExport(ServingProfile):
     dflash_n_draft: int | None = Field(default=None, ge=0)
     context: int | None = Field(default=None, gt=1)
     native_kv_storage: Literal["fp16", "q4_1"] | None = None
+    # False serves a variant with a vision encoder as text only unless the user asks for images.
+    image: bool | None = None
     # A .ptn variant's vision package, relative to the model directory.
     vision: str | None = None
     files: list[str] | None = None

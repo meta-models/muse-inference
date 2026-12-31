@@ -67,6 +67,8 @@ muse-inference pull glimmer_1_5 --variant cuda-int4-text-vision
 muse-inference pull glimmer_1_5 --variant cuda-nvfp4-text-vision
 ```
 
+To serve one of these as text only, run `muse-inference serve --no-image`. The vision encoder is not loaded, which leaves more memory for text.
+
 ## Other setup options
 
 <details>

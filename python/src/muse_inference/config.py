@@ -33,6 +33,7 @@ class Settings(BaseModel):
     prefix_cache_entries: int = Field(ge=0)
     prefix_checkpoint_prompt_end: Literal["initial", "every"]
     dflash: bool
+    image: bool = True
     dflash_n_draft: int = Field(ge=0)
     kv_storage: Literal["fp32", "q4_gs32_zpf16", "q4_1"] | None = None
     helion_attention: bool = False

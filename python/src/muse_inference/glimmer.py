@@ -24,16 +24,18 @@ from .config import Settings
 from .resources import installed_backend, installed_rocm_version, native_dir, resource_path
 
 
-def supports_images(model: Path) -> bool:
-    """Match the selected program, preserving its snapshot path for sibling lookup."""
+def has_vision_program(model: Path) -> bool:
     try:
-        if not (model.parent / "pos_embed.bin").is_file() or not model.is_file():
-            return False
         with model.open("rb") as file:
             return has_vision_encoder(file)
     except (OSError, ValueError):
         # An unavailable or unrecognized export must not enable vision or block text startup.
         return False
+
+
+def supports_images(model: Path) -> bool:
+    """Match the selected program, preserving its snapshot path for sibling lookup."""
+    return (model.parent / "pos_embed.bin").is_file() and has_vision_program(model)
 
 
 def context_limit(model: Path) -> int | None:
@@ -49,7 +51,7 @@ def context_limit(model: Path) -> int | None:
 
 def accepts_images(model: Path, settings: Settings) -> bool:
     """Whether serve takes images for this model: a .pte with its vision program, or a .ptn with a vision package."""
-    return supports_images(model) or (model.suffix == ".ptn" and bool(settings.native_vision_ptn))
+    return settings.image and (supports_images(model) or (model.suffix == ".ptn" and bool(settings.native_vision_ptn)))
 
 
 NVIDIA_DRIVER = Path("/proc/driver/nvidia/version")
@@ -214,7 +216,7 @@ def native_vision_options(settings: Settings) -> list[str]:
     The launcher compares the sources both packages record and the worker checks the vision package's
     contract, so serve only checks that the package exists.
     """
-    if not settings.native_vision_ptn:
+    if not settings.native_vision_ptn or not settings.image:
         return []
     if "--native-vision-ptn" not in launcher_help():
         raise ValueError("This installation cannot serve images with .ptn models: its launcher has no native vision support.")
@@ -307,6 +309,20 @@ def default_max_tokens_options(settings: Settings) -> list[str]:
 MAX_VISION_PATCHES = 4096
 
 
+def image_options(model: Path, settings: Settings) -> list[str]:
+    """A .pte's position table for images, or --no-image to leave its vision encoder unloaded."""
+    if settings.image:
+        return ["--pos-embed-path", str(model.with_name("pos_embed.bin"))] if supports_images(model) else []
+    if not has_vision_program(model):
+        # A text-only export already serves text only, on any launcher.
+        return []
+    if "--no-image" not in launcher_help():
+        raise ValueError(
+            "This installation cannot serve a .pte with a vision encoder as text only: its launcher has no --no-image."
+        )
+    return ["--no-image"]
+
+
 def server_options(model: Path, settings: Settings) -> list[str]:
     tokenizer = resource_path(settings.tokenizer)
     native = model.suffix == ".ptn"
@@ -368,8 +384,7 @@ def server_options(model: Path, settings: Settings) -> list[str]:
         if not data.is_file():
             raise ValueError(f"CUDA export data missing: {data}. Keep the .pte and .ptd together.")
         options.extend(["--data-path", str(data)])
-    if supports_images(model):
-        options.extend(["--pos-embed-path", str(model.with_name("pos_embed.bin"))])
+    options.extend(image_options(model, settings))
     if settings.dflash:
         options.extend(["--dflash", "--dflash-n-draft", str(settings.dflash_n_draft)])
     if settings.kv_storage is not None:
