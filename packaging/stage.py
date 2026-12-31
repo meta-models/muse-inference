@@ -82,12 +82,26 @@ def stb_directory(build: Path) -> Path:
 
 
 def stage(
-    source: Path, worker_dir: Path, *, editable: bool = False, ffmpeg_prefix: Path | None = None
+    source: Path,
+    worker_dir: Path,
+    *,
+    editable: bool = False,
+    ffmpeg_prefix: Path | None = None,
+    applied_patches: list[str] | None = None,
+    patches_hash: str = "",
 ) -> None:
     # Validate the entire replacement before touching an existing editable install.
     with tempfile.TemporaryDirectory(prefix=".stage-", dir=PACKAGE) as temporary:
         staged = Path(temporary)
-        revision = _stage(source, worker_dir, staged, editable=editable, ffmpeg_prefix=ffmpeg_prefix)
+        revision = _stage(
+            source,
+            worker_dir,
+            staged,
+            editable=editable,
+            ffmpeg_prefix=ffmpeg_prefix,
+            applied_patches=applied_patches,
+            patches_hash=patches_hash,
+        )
         for name in ("_vendor", "_native"):
             destination = PACKAGE / name
             if destination.exists():
@@ -122,14 +136,23 @@ def rocm_provenance(payload: Path) -> dict:
         raise ValueError(f"ROCm payload misses licenses/ for: {', '.join(unlicensed)}")
     metadata = {key: recorded[key] for key in ("repository", "revision")}
     metadata.update(backend="rocm", rocm_version=recorded["rocm_version"], gpu_targets=recorded["gpu_targets"], ggml_backend_dl=True)
-    for key in ("distribution", "local_changes"):
+    for key in ("distribution", "local_changes", "patches_hash"):
         if key in recorded:
             metadata[key] = str(recorded[key])
+    if "patches" in recorded:
+        metadata["patches"] = list(recorded["patches"])
     return metadata
 
 
 def _stage(
-    source: Path, worker_dir: Path, package: Path, *, editable: bool, ffmpeg_prefix: Path | None = None
+    source: Path,
+    worker_dir: Path,
+    package: Path,
+    *,
+    editable: bool,
+    ffmpeg_prefix: Path | None = None,
+    applied_patches: list[str] | None = None,
+    patches_hash: str = "",
 ) -> str:
     acquisition = runpy.run_path(str(ROOT / "packaging/source.py"))
     linux = platform.system() == "Linux"
@@ -154,6 +177,9 @@ def _stage(
             local_changes = acquisition["local_source_hash"](source)
             if local_changes:
                 metadata["local_changes"] = local_changes
+        if applied_patches:
+            metadata["patches"] = list(applied_patches)
+            metadata["patches_hash"] = patches_hash
     worker = worker_dir / "muse_glimmer_batching_worker"
     if cuda:
         metadata["backend"] = "cuda"
